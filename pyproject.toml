@@ -1,0 +1,10 @@
+[project]
+name = "tracenet-ai"
+version = "0.1.0"
+description = "AI-Powered Network Traffic Investigation & Attack Reconstruction Platform"
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

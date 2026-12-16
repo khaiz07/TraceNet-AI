@@ -1,0 +1,10 @@
+# Phase 1 & Phase 2 dependencies (kept lightweight for 8 GB RAM environments).
+# Plotly and Scikit-learn will be added in their respective phases.
+fastapi>=0.115.0
+uvicorn>=0.32.0
+streamlit>=1.40.0
+httpx>=0.28.0
+pydantic-settings>=2.6.0
+python-multipart>=0.0.10
+scapy>=2.6.0
+pytest>=8.0.0
