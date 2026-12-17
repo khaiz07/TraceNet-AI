@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from tracenet.detection.risk import build_finding_key
 from tracenet.detection.schemas import DetectionFinding
@@ -339,6 +339,28 @@ class InvestigationStore:
             flows=flows,
         )
 
+    @staticmethod
+    def _row_to_packet_record(row: sqlite3.Row) -> PacketRecord:
+        """Map a SQLite packets row to a PacketRecord model."""
+        return PacketRecord(
+            packet_index=row["packet_index"],
+            timestamp=row["timestamp"],
+            src_ip=row["src_ip"],
+            dst_ip=row["dst_ip"],
+            src_port=row["src_port"],
+            dst_port=row["dst_port"],
+            protocol=row["protocol"],
+            packet_size=row["packet_size"],
+            tcp_flags=row["tcp_flags"],
+            dns_query=row["dns_query"],
+            dns_qtype=row["dns_qtype"],
+            http_metadata=(
+                HttpMetadata.model_validate(json.loads(row["http_metadata_json"]))
+                if row["http_metadata_json"]
+                else None
+            ),
+        )
+
     def get_packets(
         self,
         analysis_id: str,
@@ -368,27 +390,7 @@ class InvestigationStore:
                 (analysis_id, limit, offset),
             ).fetchall()
 
-        packets = [
-            PacketRecord(
-                packet_index=row["packet_index"],
-                timestamp=row["timestamp"],
-                src_ip=row["src_ip"],
-                dst_ip=row["dst_ip"],
-                src_port=row["src_port"],
-                dst_port=row["dst_port"],
-                protocol=row["protocol"],
-                packet_size=row["packet_size"],
-                tcp_flags=row["tcp_flags"],
-                dns_query=row["dns_query"],
-                dns_qtype=row["dns_qtype"],
-                http_metadata=(
-                    HttpMetadata.model_validate(json.loads(row["http_metadata_json"]))
-                    if row["http_metadata_json"]
-                    else None
-                ),
-            )
-            for row in packet_rows
-        ]
+        packets = [self._row_to_packet_record(row) for row in packet_rows]
 
         return PcapPacketsResponse(
             analysis_id=analysis_id,
@@ -397,6 +399,43 @@ class InvestigationStore:
             offset=offset,
             packets=packets,
         )
+
+    def get_packets_by_indices(
+        self,
+        analysis_id: str,
+        indices: Iterable[int],
+    ) -> list[PacketRecord]:
+        """Fetch specific packet records by 1-based packet_index using parameterized batches."""
+        valid_indices = sorted(
+            {
+                idx
+                for idx in indices
+                if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 1
+            }
+        )
+        if not valid_indices:
+            return []
+
+        batch_size = 500
+        collected: list[PacketRecord] = []
+        with self._connect() as conn:
+            for start in range(0, len(valid_indices), batch_size):
+                batch = valid_indices[start : start + batch_size]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"""
+                    SELECT packet_index, timestamp, src_ip, dst_ip, src_port, dst_port,
+                           protocol, packet_size, tcp_flags, dns_query, dns_qtype,
+                           http_metadata_json
+                    FROM packets
+                    WHERE analysis_id = ? AND packet_index IN ({placeholders})
+                    ORDER BY packet_index ASC
+                    """,
+                    [analysis_id, *batch],
+                ).fetchall()
+                collected.extend(self._row_to_packet_record(row) for row in rows)
+
+        return collected
 
     def analysis_exists(self, analysis_id: str) -> bool:
         """Return True if an analysis record exists in SQLite."""

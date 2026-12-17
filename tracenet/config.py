@@ -7,6 +7,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tracenet import APP_FULL_NAME, APP_NAME, __version__
+from tracenet.ai.config import AIConfig
 from tracenet.detection.config import DetectionThresholds
 from tracenet.investigation.config import CorrelationConfig
 
@@ -26,6 +27,7 @@ class Settings(BaseSettings):
     max_upload_size_bytes: int = 25 * 1024 * 1024  # 25 MB limit for 8 GB RAM systems
     detection_thresholds: DetectionThresholds = Field(default_factory=DetectionThresholds)
     correlation_config: CorrelationConfig = Field(default_factory=CorrelationConfig)
+    ai_config: AIConfig = Field(default_factory=AIConfig)
 
     model_config = SettingsConfigDict(
         env_prefix="TRACENET_",
