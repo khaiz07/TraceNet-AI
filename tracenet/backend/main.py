@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 import uvicorn
 
-from tracenet.backend.routes import detections, health, investigations, pcap
+from tracenet.backend.routes import ai, detections, health, investigations, pcap
 from tracenet.config import get_settings
 
 
@@ -19,6 +19,7 @@ def create_app() -> FastAPI:
     application.include_router(pcap.router)
     application.include_router(detections.router)
     application.include_router(investigations.router)
+    application.include_router(ai.router)
     return application
 
 

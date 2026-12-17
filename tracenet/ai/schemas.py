@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from tracenet.detection.schemas import DetectionFinding
 from tracenet.investigation.schemas import (
@@ -70,6 +70,14 @@ class InvestigationQuestionRequest(BaseModel):
     """Natural-language analyst question scoped to a stored PCAP analysis."""
 
     question: str = Field(..., min_length=3, max_length=1000)
+
+    @field_validator("question")
+    @classmethod
+    def _validate_non_blank_question(cls, value: str) -> str:
+        stripped = value.strip()
+        if len(stripped) < 3:
+            raise ValueError("Question must contain at least 3 non-whitespace characters.")
+        return stripped
 
 
 class InvestigationQuestionResponse(BaseModel):

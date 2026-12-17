@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator
 
 from tracenet.detection.risk import build_finding_key
 from tracenet.detection.schemas import DetectionFinding
@@ -22,6 +22,9 @@ from tracenet.pcap.schemas import (
     PcapSummaryResponse,
     TrafficSummary,
 )
+
+if TYPE_CHECKING:
+    from tracenet.ai.schemas import InvestigationReportResponse
 
 
 class InvestigationStore:
@@ -188,6 +191,42 @@ class InvestigationStore:
                     completed_at TEXT NOT NULL,
                     FOREIGN KEY (analysis_id) REFERENCES analyses(analysis_id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS ai_interactions (
+                    interaction_id TEXT PRIMARY KEY,
+                    analysis_id TEXT NOT NULL,
+                    interaction_type TEXT NOT NULL,
+                    prompt_input TEXT NOT NULL,
+                    response_text TEXT NOT NULL,
+                    cited_finding_ids_json TEXT NOT NULL,
+                    packet_references_json TEXT NOT NULL,
+                    grounding_warnings_json TEXT NOT NULL,
+                    provider_used TEXT NOT NULL,
+                    model_used TEXT NOT NULL,
+                    is_fallback INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (analysis_id) REFERENCES analyses(analysis_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ai_interactions_analysis
+                    ON ai_interactions (analysis_id, created_at ASC);
+
+                CREATE TABLE IF NOT EXISTS ai_reports (
+                    report_id TEXT PRIMARY KEY,
+                    analysis_id TEXT NOT NULL,
+                    report_format TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    markdown_content TEXT NOT NULL,
+                    provider_used TEXT NOT NULL,
+                    model_used TEXT NOT NULL,
+                    is_fallback INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (analysis_id) REFERENCES analyses(analysis_id) ON DELETE CASCADE,
+                    UNIQUE (analysis_id, report_format)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ai_reports_analysis
+                    ON ai_reports (analysis_id);
                 """
             )
             stage_cols = {
@@ -810,3 +849,139 @@ class InvestigationStore:
             )
             for row in rows
         ]
+
+    def save_ai_interaction(
+        self,
+        *,
+        interaction_id: str,
+        analysis_id: str,
+        interaction_type: str,
+        prompt_input: str,
+        response_text: str,
+        cited_finding_ids: list[str],
+        packet_references: list[int],
+        grounding_warnings: list[str],
+        provider_used: str,
+        model_used: str,
+        is_fallback: bool,
+    ) -> None:
+        """Persist a non-secret AI Q&A or explanation interaction."""
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_interactions (
+                    interaction_id, analysis_id, interaction_type, prompt_input,
+                    response_text, cited_finding_ids_json, packet_references_json,
+                    grounding_warnings_json, provider_used, model_used,
+                    is_fallback, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    interaction_id,
+                    analysis_id,
+                    interaction_type,
+                    prompt_input,
+                    response_text,
+                    json.dumps(cited_finding_ids),
+                    json.dumps(packet_references),
+                    json.dumps(grounding_warnings),
+                    provider_used,
+                    model_used,
+                    int(is_fallback),
+                    created_at,
+                ),
+            )
+
+    def get_ai_interactions(self, analysis_id: str) -> list[dict]:
+        """Return stored non-secret AI interaction history for an analysis_id."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT interaction_id, analysis_id, interaction_type, prompt_input,
+                       response_text, cited_finding_ids_json, packet_references_json,
+                       grounding_warnings_json, provider_used, model_used,
+                       is_fallback, created_at
+                FROM ai_interactions
+                WHERE analysis_id = ?
+                ORDER BY created_at ASC
+                """,
+                (analysis_id,),
+            ).fetchall()
+
+        return [
+            {
+                "interaction_id": row["interaction_id"],
+                "analysis_id": row["analysis_id"],
+                "interaction_type": row["interaction_type"],
+                "prompt_input": row["prompt_input"],
+                "response_text": row["response_text"],
+                "cited_finding_ids": json.loads(row["cited_finding_ids_json"]),
+                "packet_references": json.loads(row["packet_references_json"]),
+                "grounding_warnings": json.loads(row["grounding_warnings_json"]),
+                "provider_used": row["provider_used"],
+                "model_used": row["model_used"],
+                "is_fallback": bool(row["is_fallback"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def get_ai_report(
+        self,
+        analysis_id: str,
+        report_format: str,
+    ) -> "InvestigationReportResponse | None":
+        """Fetch a cached AI investigation report if present."""
+        from tracenet.ai.schemas import InvestigationReportResponse
+
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT report_json
+                FROM ai_reports
+                WHERE analysis_id = ? AND report_format = ?
+                """,
+                (analysis_id, report_format),
+            ).fetchone()
+        if row is None:
+            return None
+        return InvestigationReportResponse.model_validate_json(row["report_json"])
+
+    def save_ai_report(
+        self,
+        *,
+        report_id: str,
+        report: "InvestigationReportResponse",
+    ) -> None:
+        """Idempotently cache an investigation report per (analysis_id, report_format)."""
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_reports (
+                    report_id, analysis_id, report_format, report_json,
+                    markdown_content, provider_used, model_used,
+                    is_fallback, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(analysis_id, report_format) DO UPDATE SET
+                    report_id = excluded.report_id,
+                    report_json = excluded.report_json,
+                    markdown_content = excluded.markdown_content,
+                    provider_used = excluded.provider_used,
+                    model_used = excluded.model_used,
+                    is_fallback = excluded.is_fallback,
+                    created_at = excluded.created_at
+                """,
+                (
+                    report_id,
+                    report.analysis_id,
+                    report.report_format,
+                    report.model_dump_json(),
+                    report.markdown_content,
+                    report.provider_used,
+                    report.model_used,
+                    int(report.is_fallback),
+                    created_at,
+                ),
+            )
