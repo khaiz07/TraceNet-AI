@@ -1,5 +1,7 @@
 """Deterministic, evidence-grounded investigation narrative generator."""
 
+from datetime import datetime, timezone
+
 from tracenet.detection.schemas import DetectionFinding
 from tracenet.investigation.schemas import (
     AttackCorrelation,
@@ -26,19 +28,43 @@ def build_narrative(
 
     observed_facts = [
         (
-            f"Capture '{pcap_summary.filename}' ({pcap_summary.file_size_bytes:,} bytes) "
-            f"contains {summary.total_packets} packet(s) and {summary.total_bytes:,} total bytes "
-            f"across {pcap_summary.flow_count} flow(s)."
+            f"Capture '{pcap_summary.filename}' has a PCAP file size of "
+            f"{pcap_summary.file_size_bytes:,} bytes on disk (including capture headers) "
+            f"and contains {summary.total_packets} packet(s) totaling "
+            f"{summary.total_bytes:,} captured packet bytes across {pcap_summary.flow_count} flow(s)."
         ),
         (
             f"Observed {summary.unique_src_ips} unique source IP(s) and "
             f"{summary.unique_dst_ips} unique destination IP(s); protocol counts: {protocols}."
         ),
     ]
-    if timeline:
-        observed_facts.append(
-            f"Recorded timestamps span from {timeline[0].timestamp} to {timeline[-1].timestamp}."
+    time_span_note = ""
+    first_ts = pcap_summary.capture_start
+    last_ts = pcap_summary.capture_end
+    if first_ts is None or last_ts is None:
+        candidate_starts = [f.first_seen for f in pcap_summary.flows] + (
+            [timeline[0].timestamp] if timeline else []
         )
+        candidate_ends = [f.last_seen for f in pcap_summary.flows] + (
+            [timeline[-1].timestamp] if timeline else []
+        )
+        if first_ts is None and candidate_starts:
+            first_ts = min(candidate_starts)
+        if last_ts is None and candidate_ends:
+            last_ts = max(candidate_ends)
+
+    if first_ts is not None and last_ts is not None:
+        date_note = ""
+        try:
+            first_dt = datetime.fromisoformat(first_ts.replace("Z", "+00:00"))
+            if first_dt.year < datetime.now(timezone.utc).year:
+                date_note = f" (historical capture dated {first_dt.date().isoformat()})"
+        except ValueError:
+            date_note = ""
+        observed_facts.append(
+            f"Capture time range (original timestamps preserved): {first_ts} to {last_ts}{date_note}."
+        )
+        time_span_note = f" spanning {first_ts} to {last_ts}{date_note}"
 
     detection_conclusions: list[str] = []
     if findings:
@@ -94,15 +120,35 @@ def build_narrative(
     }
 
     uncertainties = [
-        "Network packet captures cannot verify endpoint execution, credential validity, or successful compromise without host/EDR logs.",
-        "A port scan followed by suspicious HTTP requests or authentication attempts does not prove Initial Access or compromise succeeded.",
-        "Private-to-private network communication alone does not establish Lateral Movement.",
-        "C2 beaconing indicators do not prove malware execution, and large outbound transfers are not confirmed data theft.",
-        "Encrypted traffic (TLS/HTTPS, SSH, RDP, DoH) is opaque to payload inspection.",
+        "Passive PCAP telemetry lacks endpoint process information and host/EDR logs, so malware execution, credential validity, host roles, or compromise outcome cannot be confirmed.",
+        "Encrypted payloads (TLS/HTTPS, SSH, RDP, DoH) and activity outside the captured time window are not observable.",
     ]
+    has_dns = (
+        "DNS" in summary.protocol_distribution
+        or any(f.category == "dns_anomaly" for f in findings)
+        or any(fl.dst_port in (53, 5353) or fl.src_port in (53, 5353) for fl in pcap_summary.flows)
+    )
+    if has_dns:
+        uncertainties.append(
+            "DNS metadata inspection covers query names, types, and QR flags; DNS response-code (RCODE/NXDOMAIN) and authoritative answer analysis may be incomplete."
+        )
+    if findings or any(s.classification_status != "Insufficient Evidence" for s in stages):
+        uncertainties.append(
+            "Correlated detections, port scans, suspicious HTTP patterns, private-to-private traffic, C2 intervals, and large outbound transfers are network indicators rather than proof of compromise or confirmed data theft."
+        )
     for stage in stages:
-        if stage.limitations not in uncertainties:
-            uncertainties.append(stage.limitations)
+        if not stage.limitations or stage.limitations in uncertainties:
+            continue
+        low = stage.limitations.lower()
+        if (
+            ("host/edr" in low or "endpoint" in low)
+            and any("host/edr" in u.lower() for u in uncertainties)
+        ) or (
+            ("encrypt" in low or "tls" in low)
+            and any("encrypt" in u.lower() for u in uncertainties)
+        ):
+            continue
+        uncertainties.append(stage.limitations)
 
     recommended_steps: list[str] = []
     seen_steps: set[str] = set()
@@ -113,19 +159,26 @@ def build_narrative(
                 recommended_steps.append(step)
     if not recommended_steps:
         recommended_steps.append(
-            "No immediate remediation triggered; retain PCAP metadata if part of a broader host investigation."
+            "No remediation actions are warranted because no threat findings were triggered; "
+            "retain capture metadata only if needed for baseline reference or external host-log correlation."
         )
 
     if findings:
         overview = (
-            f"Analyzed {summary.total_packets} packets in '{pcap_summary.filename}'. "
+            f"Analyzed {summary.total_packets} captured packet(s) in '{pcap_summary.filename}' "
+            f"(PCAP file size {pcap_summary.file_size_bytes:,} bytes on disk; "
+            f"{summary.total_bytes:,} captured packet bytes){time_span_note}. "
             f"Detected {len(findings)} finding(s), {len(correlations)} correlation(s), "
             f"and {len(stages)} classified investigation stage(s)."
         )
     else:
         overview = (
-            f"Analyzed {summary.total_packets} packets in '{pcap_summary.filename}'. "
-            f"No suspicious detections or attack sequences were identified from the available evidence."
+            f"Analyzed {summary.total_packets} captured packet(s) in '{pcap_summary.filename}' "
+            f"(PCAP file size {pcap_summary.file_size_bytes:,} bytes on disk; "
+            f"{summary.total_bytes:,} captured packet bytes){time_span_note}. "
+            "No rule-based threat detections or correlated attack sequences were triggered; "
+            "absence of triggered rules indicates no matched signatures/thresholds rather than "
+            "proof that all observed traffic is benign."
         )
 
     return InvestigationNarrative(

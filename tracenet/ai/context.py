@@ -2,7 +2,8 @@
 
 from tracenet.ai.config import AIConfig
 from tracenet.ai.grounding import (
-    format_untrusted_evidence_prompt,
+    _collect_known_ips,
+    fit_evidence_bundle_to_budget,
     sanitize_evidence_bundle,
 )
 from tracenet.ai.schemas import EvidenceBundle
@@ -39,7 +40,13 @@ def _select_targeted_indices(
     def _add_evenly(refs: list[int], budget: int) -> None:
         if not refs or budget <= 0:
             return
-        unique_refs = sorted(set(refs))
+        unique_refs = sorted(
+            {
+                idx
+                for idx in refs
+                if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 1
+            }
+        )
         if len(unique_refs) <= budget:
             chosen = unique_refs
         elif budget == 1:
@@ -79,6 +86,30 @@ def _select_targeted_indices(
             for ref in ev.packet_references
         ]
         _add_evenly(timeline_refs, max_packets - len(ordered_candidates))
+
+    if len(ordered_candidates) < max_packets:
+        flow_events = [
+            ev
+            for ev in timeline
+            if ev.evidence_source == "flow" and ev.packet_references
+        ]
+        # First include the first referenced packet from each flow highlight
+        for ev in flow_events:
+            if len(ordered_candidates) >= max_packets:
+                break
+            first_ref = ev.packet_references[0]
+            if first_ref not in seen:
+                seen.add(first_ref)
+                ordered_candidates.append(first_ref)
+
+        # Use any remaining capacity for additional flow packet references
+        if len(ordered_candidates) < max_packets:
+            remaining_flow_refs = [
+                ref
+                for ev in flow_events
+                for ref in ev.packet_references[1:]
+            ]
+            _add_evenly(remaining_flow_refs, max_packets - len(ordered_candidates))
 
     return sorted(ordered_candidates)
 
@@ -142,6 +173,9 @@ class EvidenceContextBuilder:
         bundle = EvidenceBundle(
             analysis_id=analysis_id,
             filename=pcap_summary.filename,
+            file_size_bytes=pcap_summary.file_size_bytes,
+            capture_start=pcap_summary.capture_start,
+            capture_end=pcap_summary.capture_end,
             summary=pcap_summary.summary,
             top_flows=pcap_summary.flows[:_MAX_FLOWS_IN_CONTEXT],
             findings=findings,
@@ -149,8 +183,12 @@ class EvidenceContextBuilder:
             stages=stages,
             timeline_highlights=highlights,
             targeted_packets=targeted_packets,
+            retrieved_packet_indices=sorted(p.packet_index for p in targeted_packets),
         )
-        return sanitize_evidence_bundle(bundle)
+        sanitized = sanitize_evidence_bundle(bundle)
+        return sanitized.model_copy(
+            update={"known_ips": sorted(_collect_known_ips(sanitized))}
+        )
 
     def build_prompt_context(
         self,
@@ -165,8 +203,8 @@ class EvidenceContextBuilder:
             target_finding_id=target_finding_id,
             include_packets=include_packets,
         )
-        rendered = format_untrusted_evidence_prompt(
+        fitted_bundle, rendered = fit_evidence_bundle_to_budget(
             bundle,
             max_tokens_budget=self.config.max_context_tokens_budget,
         )
-        return bundle, rendered
+        return fitted_bundle, rendered

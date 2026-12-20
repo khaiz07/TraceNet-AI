@@ -32,6 +32,19 @@ class _DnsSourceState:
             self.last_seen = pkt.timestamp
 
 
+def _is_dns_query_packet(pkt: PacketRecord) -> bool:
+    """Return True only for DNS queries (QR=0), ignoring resolver responses (QR=1)."""
+    if not (pkt.src_ip and pkt.dns_query):
+        return False
+    if pkt.dns_qr is not None:
+        return pkt.dns_qr == 0
+    # Fallback for legacy DB records persisted before dns_qr extraction:
+    # traffic sent from DNS service port 53/5353 to a non-service port is a response.
+    if pkt.src_port in (53, 5353) and pkt.dst_port not in (53, 5353):
+        return False
+    return True
+
+
 class DnsAnomalyDetector:
     """Detects long DNS queries, high query frequency, and tunneling heuristics."""
 
@@ -40,9 +53,10 @@ class DnsAnomalyDetector:
         self._sources: dict[str, _DnsSourceState] = defaultdict(_DnsSourceState)
 
     def process_packet(self, pkt: PacketRecord) -> None:
-        """Inspect DNS query packets for length, entropy, and query-rate anomalies."""
-        if not (pkt.src_ip and pkt.dns_query):
+        """Inspect DNS query packets (QR=0) for length, entropy, and query-rate anomalies."""
+        if not _is_dns_query_packet(pkt):
             return
+        assert pkt.src_ip is not None and pkt.dns_query is not None
 
         query = pkt.dns_query.strip().lower()
         state = self._sources[pkt.src_ip]

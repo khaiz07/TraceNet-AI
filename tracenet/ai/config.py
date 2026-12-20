@@ -3,7 +3,7 @@
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 AIProviderType = Literal[
     "none",
@@ -20,6 +20,14 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "ollama": "http://127.0.0.1:11434",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "anthropic": "https://api.anthropic.com/v1",
+}
+
+DEFAULT_MODELS: dict[str, str] = {
+    "none": "deterministic",
+    "openai_compatible": "gpt-4o-mini",
+    "ollama": "llama3.2",
+    "gemini": "gemini-3.5-flash-lite",
+    "anthropic": "claude-3-5-haiku-latest",
 }
 
 
@@ -56,6 +64,12 @@ class AIConfig(BaseModel):
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("AI base_url must be a valid http or https URL.")
         return stripped
+
+    @model_validator(mode="after")
+    def _resolve_provider_default_model(self) -> "AIConfig":
+        if self.provider != "none" and self.model == "deterministic":
+            self.model = DEFAULT_MODELS.get(self.provider, self.model)
+        return self
 
     def resolved_base_url(self) -> str | None:
         """Return explicit base_url or default endpoint URL for the configured provider."""

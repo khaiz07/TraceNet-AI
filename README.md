@@ -2,230 +2,205 @@
 
 **AI-Powered Network Traffic Investigation & Attack Reconstruction Platform**
 
-TraceNet AI is a modular cybersecurity platform designed to analyze PCAP network capture files, detect suspicious network activities, reconstruct potential attack sequences, and assist analysts with structured security investigations.
+---
+
+## Project Overview
+
+TraceNet AI is a defensive cybersecurity application that analyzes passive `.pcap` and `.pcapng` captures, detects suspicious network patterns using rule-based checks, reconstructs chronological timelines and related activity sequences, and provides optional evidence-grounded AI assistance.
+
+It helps **beginners** understand alerts through plain-English summaries, a five-part finding guide, and a built-in glossary, while preserving full **SOC-level technical evidence**—finding and correlation IDs, IPs, timestamps, ports, protocols, packet sizes, DNS queries, thresholds, confidence scores, and copyable packet references. Designed for 8 GB RAM systems using SQLite and targeted packet queries rather than loading entire captures into memory.
 
 ---
 
-## Current Status: Phase 4 — Attack Reconstruction & Investigation Timeline
+## Screenshots
 
-Phase 1 (Core Foundation), Phase 2 (PCAP Analysis Engine), Phase 3 (Network Threat Detection Engine), and Phase 4 (Attack Reconstruction & Investigation Timeline) are implemented:
+### 1. Overview & Traffic Dashboard
+![TraceNet AI Overview and Traffic Dashboard](docs/screenshots/1.png)
 
-- **Phase 1 (Core Foundation):** Modular package layout, FastAPI `/health` endpoint, Streamlit connectivity check, `pydantic-settings` configuration, and `pytest` health tests.
-- **Phase 2 (PCAP Analysis Engine):**
-  - Safe `.pcap` and `.pcapng` ingestion (`tracenet/pcap/processor.py`) with extension, upload size (25 MB default), magic-byte, and packet/block framing validation. Uploaded files are stored strictly inside `data/uploads/`.
-  - Packet extraction (`tracenet/pcap/analyzer.py`) using Scapy for timestamp, source/destination IPs, ports, protocol, packet size, TCP flags, DNS queries, and passive HTTP/1.x metadata.
-  - Streaming traffic summary and 5-tuple flow aggregation (`tracenet/pcap/summary.py`).
-  - SQLite persistence (`tracenet/storage/database.py` at `data/tracenet.db`) for analyses, packets, and flows.
-  - FastAPI endpoints: `POST /api/pcap/upload`, `GET /api/pcap/{analysis_id}/summary`, and `GET /api/pcap/{analysis_id}/packets`.
-  - Streamlit PCAP upload and traffic inspection UI (`tracenet/frontend/app.py`).
-- **Phase 3 (Network Threat Detection Engine):**
-  - Evidence-based modular detectors (`tracenet/detection/rules/`) reading SQLite packets in memory-safe batches (`iter_packets`) and flows (`get_flows`): Port Scan / TCP SYN Scan, HTTP Brute-Force, DNS Anomaly & Tunneling heuristics, C2 Beaconing, Suspicious Large Outbound Transfer (Data Exfiltration indicator), Suspicious HTTP payloads, and ICMP Anomalies.
-  - Explainable, deterministic severity & risk scoring (`tracenet/detection/risk.py`) with configurable `DetectionThresholds` (`tracenet/detection/config.py`).
-  - Deduplicated SQLite persistence (`findings` and `detection_runs` tables).
-  - FastAPI endpoints: `GET /api/detections/{analysis_id}` and `GET /api/detections/{analysis_id}/summary`.
-- **Phase 4 (Attack Reconstruction & Investigation Timeline):**
-  - Chronological timeline builder (`tracenet/investigation/timeline.py`) combining bounded packet highlights, flows, and detection findings.
-  - Selective attack correlation engine (`tracenet/investigation/correlator.py`) linking findings by shared source/destination/pivot IPs, temporal proximity, and valid category progressions with configurable `CorrelationConfig`.
-  - Cautious attack-stage classifier (`tracenet/investigation/stages.py`) and deterministic narrative generator (`tracenet/investigation/narrative.py`) distinguishing observed facts, detection conclusions, and possible interpretations without AI/LLM fabrication.
-  - Deduplicated SQLite tables (`investigation_events`, `attack_correlations`, `investigation_stages`, `investigation_runs`).
-  - FastAPI endpoints: `GET /api/investigations/{analysis_id}/timeline`, `GET /api/investigations/{analysis_id}/correlations`, `GET /api/investigations/{analysis_id}/reconstruction`, and `GET /api/investigations/{analysis_id}/summary`.
+### 2. Threat Detections & Risk Summary
+![TraceNet AI Threat Detections and Risk Summary](docs/screenshots/2.png)
 
-> **Note:** ML anomaly detection (Scikit-learn), Plotly visualizations, and AI/LLM investigation assistance are intentionally excluded in Phase 4 and deferred to later phases.
+### 3. Chronological Investigation Timeline
+![TraceNet AI Chronological Investigation Timeline](docs/screenshots/3.png)
+
+### 4. Attack Reconstruction & Stage Assessment
+![TraceNet AI Attack Reconstruction and Stage Assessment](docs/screenshots/4.png)
+
+### 5. AI Investigation Assistant
+![TraceNet AI Investigation Assistant](docs/screenshots/5.png)
+
+### 6. Investigation Report Export
+![TraceNet AI Investigation Report Export](docs/screenshots/6.png)
 
 ---
 
-## Planned Technology Stack
+## Key Features
 
-| Layer | Technology | Role |
-| :--- | :--- | :--- |
-| **Language** | Python | Core implementation language |
-| **Backend API** | FastAPI + Uvicorn | Lightweight REST API and investigation orchestration |
-| **Frontend UI** | Streamlit | Interactive analyst interface |
-| **Packet Analysis** | Scapy | PCAP/PCAPNG parsing and packet/flow extraction |
-| **Storage** | SQLite | Zero-server local persistence for analyses, packets, and flows |
-| **Anomaly Detection** | Scikit-learn *(later phase)* | Lightweight statistical/ML anomaly detection |
-| **Visualization** | Plotly *(later phase)* | Interactive traffic and attack-timeline charts |
+- **PCAP/PCAPNG Analysis:** Extension, size (25 MB default), magic-byte, and framing validation; extracts packet metadata (including DNS `qr`/query info and passive HTTP/1.x headers) and 5-tuple flows.
+- **Rule-Based Threat Detection:** Seven modular detectors with configurable thresholds, explainable severities (`Low`–`Critical`), confidence scores (`0.00–1.00`), and capture risk scores (`0–100`).
+- **Timeline & Attack Reconstruction:** Chronological timeline across packets, flows, and alerts; selective pairwise finding correlation; cautious stage labels (`Insufficient Evidence`, `Observed Activity`, `Potential Attack Stage`, `Confirmed`).
+- **Evidence-Grounded AI Workflows:** Optional finding explanations (individual and capture-wide), natural-language Q&A, attack progression analysis, and consistent JSON/Markdown investigation report exports.
+- **Beginner-Friendly UI:** Plain-English summaries and five-part finding guides paired with collapsible technical evidence and grounding warnings.
 
 ---
 
-## Planned Architecture
+## Technology Stack
 
-```
-+-------------------------------------------------------------------+
-|                     Streamlit Frontend (UI)                       |
-|                  tracenet/frontend/app.py                         |
-+---------------------------------+---------------------------------+
-                                  | HTTP / JSON
-                                  v
-+-------------------------------------------------------------------+
-|                     FastAPI Backend (API)                         |
-|                  tracenet/backend/main.py                         |
-+--------+-------------------+-------------------+------------------+
-         |                   |                   |
-         v                   v                   v
-+----------------+  +-----------------+  +--------------------------+
-| PCAP Ingestion |  | Detection & ML  |  | Attack Reconstruction &  |
-|   (Scapy)      |  | (Scikit-learn)  |  | AI Investigation Engine  |
-| [Later Phase]  |  | [Later Phase]   |  | [Later Phase]            |
-+--------+-------+  +--------+--------+  +------------+-------------+
-         |                   |                        |
-         +-------------------+------------------------+
-                             |
-                             v
-+-------------------------------------------------------------------+
-|                   SQLite Investigation Store                      |
-|                    data/tracenet.db [Later Phase]                 |
-+-------------------------------------------------------------------+
-```
+| Layer | Technology |
+| :--- | :--- |
+| **Language** | Python (`>=3.11`) |
+| **Backend API** | FastAPI, Uvicorn |
+| **Frontend UI** | Streamlit |
+| **Packet Analysis** | Scapy |
+| **Storage** | SQLite (`data/tracenet.db`) |
+| **Validation & Config** | Pydantic, `pydantic-settings` |
+| **HTTP Client** | HTTPX |
+| **AI (Optional)** | Google Gemini REST API (plus OpenAI-compatible, Ollama, and Anthropic adapters) |
+| **Testing** | `pytest` |
 
 ---
 
-## Important Implementation Decisions
-
-1. **Decoupled Backend and Frontend (FastAPI + Streamlit):**
-   Keeping FastAPI separate from Streamlit isolates heavy packet processing and future ML workloads in the backend service, while keeping the Streamlit UI responsive and easy to test or replace.
-2. **8 GB RAM Lightweight Footprint:**
-   - Phase 1 installs only core runtime and test dependencies (`fastapi`, `uvicorn`, `streamlit`, `httpx`, `pydantic-settings`, `pytest`). Heavier libraries (`scapy`, `scikit-learn`, `plotly`) are deferred until their respective phases.
-   - SQLite is chosen over external database servers (e.g., PostgreSQL) to avoid background memory overhead on an 8 GB RAM machine.
-   - Future PCAP ingestion will stream/chunk packets rather than loading entire large captures into memory at once.
-3. **Top-Level Package Layout (`tracenet/`):**
-   Placing `tracenet/` at the project root ensures `uvicorn tracenet.backend.main:app` and `pytest` resolve imports directly from the repository root without requiring editable installs or custom `PYTHONPATH` wrappers.
-4. **No Fake Data or Placeholder Metrics:**
-   Every component reports only real runtime state. In Phase 1, the Streamlit UI displays only live `/health` status from the FastAPI server.
-5. **Typed Configuration (`pydantic-settings`):**
-   Centralizing settings in `tracenet/config.py` allows overriding host, port, environment, and future database paths via environment variables (`TRACENET_*`) or a local `.env` file without modifying source code.
-
----
-
-## Project Structure
+## System Architecture
 
 ```text
-TraceNet-AI/
-├── .venv/                         # Local Python virtual environment (gitignored)
-├── .gitignore                     # Ignores venv, caches, SQLite DBs, and PCAP files
-├── pyproject.toml                 # Project metadata and pytest configuration
-├── requirements.txt               # Phase 1 Python dependencies
-├── README.md                      # Project documentation and architecture
-├── data/                          # Local runtime directory for future DB/PCAP files
-│   └── .gitkeep
-├── tracenet/                      # Main application package
-│   ├── __init__.py                # Package version and metadata
-│   ├── config.py                  # Application settings (pydantic-settings)
-│   ├── backend/                   # FastAPI backend package
-│   │   ├── __init__.py
-│   │   ├── main.py                # FastAPI app factory & entry point
-│   │   └── routes/
-│   │       ├── __init__.py
-│   │       ├── detections.py      # /api/detections/* endpoints
-│   │       ├── health.py          # GET /health endpoint
-│   │       ├── investigations.py  # /api/investigations/* endpoints
-│   │       └── pcap.py            # /api/pcap/* endpoints
-│   ├── detection/                 # Threat detection engine & rules
-│   │   ├── __init__.py
-│   │   ├── config.py              # Configurable DetectionThresholds
-│   │   ├── engine.py              # DetectionEngine orchestrator
-│   │   ├── risk.py                # Explainable severity & risk scoring
-│   │   ├── schemas.py             # DetectionFinding & summary schemas
-│   │   ├── utils.py               # Shared IP, entropy, and finding helpers
-│   │   └── rules/
-│   │       ├── __init__.py
-│   │       ├── brute_force.py
-│   │       ├── c2_beaconing.py
-│   │       ├── data_exfiltration.py
-│   │       ├── dns_anomaly.py
-│   │       ├── icmp_anomaly.py
-│   │       ├── port_scan.py
-│   │       └── suspicious_http.py
-│   ├── investigation/             # Phase 4 timeline, correlation, stages, narrative
-│   │   ├── __init__.py
-│   │   ├── config.py              # Configurable CorrelationConfig
-│   │   ├── correlator.py          # Selective finding correlation engine
-│   │   ├── engine.py              # InvestigationEngine orchestrator
-│   │   ├── narrative.py           # Deterministic investigation narrative generator
-│   │   ├── schemas.py             # Timeline, Correlation, Stage & Summary schemas
-│   │   ├── stages.py              # Cautious attack-stage classifier
-│   │   └── timeline.py            # Chronological timeline builder
-│   ├── pcap/                      # PCAP processing, analysis, and flows
-│   │   ├── __init__.py
-│   │   ├── analyzer.py            # Packet, DNS, and passive HTTP extraction
-│   │   ├── processor.py           # Validation, safe upload storage, Scapy reader
-│   │   ├── schemas.py             # Pydantic response & domain models
-│   │   └── summary.py             # Traffic summary and 5-tuple flow accumulator
-│   ├── storage/                   # SQLite persistence layer
-│   │   ├── __init__.py
-│   │   └── database.py            # InvestigationStore (analyses, packets, flows)
-│   └── frontend/                  # Streamlit frontend package
-│       ├── __init__.py
-│       └── app.py                 # Streamlit entry point & PCAP UI
-└── tests/                         # Automated test suite
-    ├── __init__.py
-    ├── test_detections.py         # Synthetic PCAP threat detection tests
-    ├── test_health.py             # Health-check endpoint tests
-    ├── test_investigations.py     # Timeline, correlation, and reconstruction tests
-    └── test_pcap.py               # Synthetic PCAP, flow, and API tests
+PCAP / PCAPNG Upload (Streamlit / FastAPI)
+        │
+        ▼
+Scapy Packet Analysis & 5-Tuple Flow Aggregation
+        │
+        ▼
+SQLite Storage (packets, flows, findings, timeline, correlations, stages)
+        │
+        ▼
+Rule-Based Threat Detection & Risk Scoring
+        │
+        ▼
+Correlation, Timeline & Attack Reconstruction
+        │
+        ▼
+Optional AI Layer (targeted context + grounding checks or deterministic fallback)
+        │
+        ▼
+Streamlit Dashboard & JSON / Markdown Report Export
 ```
-
-### Phase 2, Phase 3 & Phase 4 Known Limitations
-
-- **Upload Size Cap:** Uploads are capped at 25 MB by default (`TRACENET_MAX_UPLOAD_SIZE_BYTES`) to protect 8 GB RAM development machines.
-- **Unencrypted HTTP/1.x Only:** Passive HTTP metadata extraction and `SuspiciousHttpDetector` / `BruteForceDetector` inspect unencrypted HTTP/1.x requests/responses within single TCP payloads (up to 4 KB); TLS-encrypted HTTPS traffic, HTTP/2+, and multi-segment reassembled payloads are not decrypted or reassembled.
-- **Encrypted Authentication Protocols Unsupported:** Brute-force detection intentionally avoids flagging generic TCP connections (e.g., SSH port 22, RDP port 3389, or HTTPS port 443) because authentication success/failure telemetry is encrypted and unavailable without decryption or host logs.
-- **Suspicious Transfers vs. Confirmed Data Theft:** `DataExfiltrationDetector` flags high-volume external outbound transfers based on configurable byte and asymmetry thresholds; legitimate backups, software pushes, or cloud uploads can trigger alerts.
-- **External IP Scope:** C2 beaconing and exfiltration detectors check globally routable destination IPs (`is_external_ip`); purely internal lateral movement or RFC 5737 documentation IPs (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) are treated as non-external.
-- **Scapy First-Import Latency on Windows:** Importing Scapy for the first time in a process on Windows takes ~15–20 seconds while network route/interface tables initialize.
-- **Timeline Cap for Lightweight Memory Footprint:** `build_timeline` caps packet-level events (`max_packet_timeline_events=60`) and flow events (`max_flow_timeline_events=50`) by default so large captures stay lightweight on 8 GB RAM systems.
-- **Pairwise Correlation & Cautious Stage Attribution:** Correlations evaluate pairwise IP/temporal/category relationships and cannot confirm causal compromise or `Collection` / `Execution` outcomes without host/EDR logs.
 
 ---
 
-## Setup & Execution (Windows PowerShell)
+## Detection Capabilities
 
-### 1. Create and Activate the Virtual Environment
+All detections are rule-based, configurable (`tracenet/detection/config.py`), and traceable to stored packet indices:
 
-If `.venv` does not exist yet:
+- **Port Scanning** — excessive destination port probes, including TCP SYN scan patterns.
+- **Brute-Force Indicators** — repeated failed auth attempts in unencrypted metadata (e.g., HTTP 401/403); does not infer brute force from generic encrypted TCP connections.
+- **DNS Anomalies** — high-frequency client queries (`qr = 0`, excluding resolver responses), long query names, and heuristic tunneling indicators.
+- **C2 Beaconing Indicators** — repeated outbound connections to external IPs at unusually regular intervals.
+- **Suspicious Large Outbound Transfers** — high-volume, asymmetric outbound transfers to external IPs (flagged as suspicious indicators, not confirmed theft).
+- **Suspicious HTTP Activity** — passive HTTP/1.x request patterns such as path traversal, SQL injection syntax, and suspicious command strings.
+- **ICMP Anomalies** — unusually high ICMP packet volumes or oversized ICMP packets.
+
+These rules cover only the seven categories above and do not detect every type of attack.
+
+---
+
+## AI Investigation
+
+- **Provider-independent & offline-safe:** Supports Gemini, OpenAI-compatible, local Ollama, and Anthropic REST APIs via `httpx`. Runs offline by default (`provider="none"`, `allow_external_llm=False`) using `DeterministicFallbackProvider`.
+- **Key & prompt security:** API keys use Pydantic `SecretStr` and are excluded from logs, responses, and SQLite. Untrusted PCAP fields are sanitized before prompting.
+- **Evidence grounding:** Retrieves only targeted packet records from SQLite within a token budget. `GroundingValidator` checks finding IDs, correlation IDs, packet references, and IPs, while post-generation checks replace contradictory packet metadata (e.g., mismatched `packet_size`), strip empty placeholders, soften overly conclusive benign claims, and keep unverified-reference warnings visible.
+- **Reliable fallback:** Timeouts, rate limits, missing keys, or invalid responses fall back to `DeterministicFallbackProvider` with a visible notice.
+
+---
+
+## Installation and Setup
+
+Instructions for **Windows PowerShell**:
+
+### 1. Create and activate a virtual environment
 
 ```powershell
 python -m venv .venv
-```
-
-Activate it in PowerShell:
-
-```powershell
 .\.venv\Scripts\Activate.ps1
 ```
 
-> **Note:** If PowerShell blocks script activation, run:
-> `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
-> Alternatively, invoke the virtual environment Python directly via `.\.venv\Scripts\python.exe`.
+> If PowerShell blocks activation, run `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` or invoke `.\.venv\Scripts\python.exe` directly.
 
-### 2. Install Dependencies
+### 2. Install dependencies
 
 ```powershell
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 3. Run the FastAPI Backend
+### 3. Configure an optional AI provider
+
+Skip this step to run offline with the deterministic fallback. Never commit `.env` or real API keys.
+
+```powershell
+# Example: Google Gemini
+$env:TRACENET_AI_CONFIG__PROVIDER = "gemini"
+$env:TRACENET_AI_CONFIG__MODEL = "gemini-3.5-flash-lite"
+$env:TRACENET_AI_CONFIG__ALLOW_EXTERNAL_LLM = "true"
+$env:TRACENET_AI_CONFIG__API_KEY = "<YOUR_GEMINI_API_KEY>"
+
+# Example: local Ollama
+# $env:TRACENET_AI_CONFIG__PROVIDER = "ollama"
+# $env:TRACENET_AI_CONFIG__MODEL = "llama3.2"
+```
+
+### 4. Start the backend
 
 ```powershell
 uvicorn tracenet.backend.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Verify the health-check endpoint in a browser or PowerShell:
+Verify health:
 
 ```powershell
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/health"
 ```
 
-### 4. Run the Streamlit Frontend (in a second PowerShell terminal)
+### 5. Start the frontend (second PowerShell terminal)
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 streamlit run tracenet/frontend/app.py
 ```
 
-### 5. Run Tests
+---
+
+## Usage Instructions
+
+Upload a `.pcap` or `.pcapng` file in the **Capture & Analysis** sidebar and click **Analyze Capture** (or load an existing `analysis_id`). Then review the five dashboard tabs:
+
+1. **Overview & Traffic:** Quick plain-English summary, glossary, packet vs. file size metrics, protocol/port/IP breakdowns, flows, and paginated packet records.
+2. **Threat Detections:** Risk score, severity/category counts, five-part finding guides, expandable copyable packet references and analyst actions, plus **Explain All** and per-finding AI explanations.
+3. **Investigation Timeline:** Chronological packet, flow, and detection events with source and severity filters.
+4. **Attack Reconstruction:** Cautious stage classifications, plain-English correlation summaries, four-part investigation narrative, optional AI progression analysis, and collapsible technical evidence.
+5. **AI Assistant & Report:** Natural-language Q&A (concise summary first, full evidence in an expander, visible grounding warnings) and Markdown/JSON report exports.
+
+---
+
+## Testing
 
 ```powershell
-pytest
+.\.venv\Scripts\python.exe -m pytest -v
 ```
+
+Latest verified result: **`76 passed, 0 failed, 1 warning`** (`21.93s`; `StarletteDeprecationWarning` from `fastapi/testclient.py` regarding `httpx` vs `httpx2`). Tests use synthetic PCAPs and mocked HTTP transports (`httpx.MockTransport`) rather than live external LLM calls.
+
+---
+
+## Limitations
+
+- **Encrypted traffic:** TLS/HTTPS, SSH, RDP, and DoH payloads cannot be inspected without decryption; passive HTTP analysis covers unencrypted HTTP/1.x packets (up to 4 KB per packet, no TCP stream reassembly).
+- **No endpoint visibility:** Passive PCAPs cannot reveal process IDs, user context, command execution, or confirm host compromise without host/EDR logs.
+- **Incomplete DNS response codes:** Query names, types, and QR flags are extracted, but DNS `RCODE`/`NXDOMAIN` values are not stored in SQLite.
+- **Indicators, not proof:** Rule-based alerts can be triggered by legitimate software, updates, monitoring pollers, or backups and always require context.
+- **AI verification scope:** Grounding validates cited IDs, IPs, packet numbers, and explicit packet metadata—not every semantic nuance in prose.
+- **Runtime constraints:** Default 25 MB upload cap, bounded timeline event limits (`60` packet / `50` flow highlights), and ~15–20s initial Scapy import on Windows.
+
+---
+
+## Disclaimer
+
+TraceNet AI is an educational and defensive network traffic investigation project. Analyze only packet captures you own or are authorized to inspect. Detections and AI explanations are investigative aids only and should be verified against packet evidence, host logs, and organizational context before taking action.

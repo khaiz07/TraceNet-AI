@@ -75,10 +75,19 @@ def _extract_ip_and_protocol(pkt: Packet) -> tuple[str | None, str | None, str]:
     return src_ip, dst_ip, "OTHER"
 
 
-def _extract_dns(pkt: Packet) -> tuple[str | None, str | None]:
-    """Extract DNS query name and record type when present."""
-    if not (pkt.haslayer(DNS) and pkt.haslayer(DNSQR)):
-        return None, None
+def _extract_dns(pkt: Packet) -> tuple[str | None, str | None, int | None]:
+    """Extract DNS query name, record type, and QR flag (0=query, 1=response)."""
+    if not pkt.haslayer(DNS):
+        return None, None, None
+
+    qr_raw = getattr(pkt[DNS], "qr", 0)
+    try:
+        dns_qr = 1 if int(qr_raw) == 1 else 0
+    except (TypeError, ValueError):
+        dns_qr = 0
+
+    if not pkt.haslayer(DNSQR):
+        return None, None, dns_qr
 
     qname_raw = pkt[DNSQR].qname
     if isinstance(qname_raw, bytes):
@@ -89,7 +98,7 @@ def _extract_dns(pkt: Packet) -> tuple[str | None, str | None]:
 
     qtype_code = getattr(pkt[DNSQR], "qtype", None)
     qtype = _DNS_QTYPES.get(int(qtype_code), str(qtype_code)) if qtype_code is not None else None
-    return (qname or None), qtype
+    return (qname or None), qtype, dns_qr
 
 
 def _parse_http_headers(lines: list[str]) -> dict[str, str]:
@@ -170,7 +179,7 @@ def extract_packet_record(pkt: Packet, packet_index: int) -> PacketRecord:
         src_port = int(udp_layer.sport)
         dst_port = int(udp_layer.dport)
 
-    dns_query, dns_qtype = _extract_dns(pkt)
+    dns_query, dns_qtype, dns_qr = _extract_dns(pkt)
     http_metadata = _extract_http(pkt)
 
     return PacketRecord(
@@ -185,5 +194,6 @@ def extract_packet_record(pkt: Packet, packet_index: int) -> PacketRecord:
         tcp_flags=tcp_flags,
         dns_query=dns_query,
         dns_qtype=dns_qtype,
+        dns_qr=dns_qr,
         http_metadata=http_metadata,
     )

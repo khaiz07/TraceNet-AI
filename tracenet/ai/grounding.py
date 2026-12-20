@@ -22,19 +22,129 @@ _DELIMITER_SPOOF_RE = re.compile(
 _FINDING_ID_RE = re.compile(r"\bfnd_[0-9a-f]{8,}\b", re.IGNORECASE)
 _CORRELATION_ID_RE = re.compile(r"\bcor_[0-9a-f]{8,}\b", re.IGNORECASE)
 _IPV4_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)")
-_SINGLE_PKT_RE = re.compile(
-    r"\b(?:packet|pkt)\s*(?:#|index\s*[:=]?\s*)?(\d+)\b",
+_PKT_LABEL = (
+    r"(?:packet(?:\s*\(s\)|s)?|pkts?|packet_references?|packet_index"
+    r"|packet\s+(?:references?|refs?|indices|numbers?|ids?))"
+)
+_PKT_NUM = r"(?:\*\*|`)?#?\d+(?!\.\d)(?:\*\*|`)?"
+_PKT_SEP = (
+    r"(?:\*\*|`)?\s*(?:(?:index|indices)\s*)?"
+    r"(?:(?:include(?:s|ing)?|are|were|is|was|such\s+as|like)\s+(?:(?:index|indices)\s*)?)?"
+    r"(?:[:=]\s*)?(?:\(\s*)?"
+)
+_PKT_MENTION_RE = re.compile(
+    rf"\b{_PKT_LABEL}{_PKT_SEP}"
+    rf"({_PKT_NUM}(?:\s*(?:,\s*(?:and\s+)?|&\s*|and\s+){_PKT_NUM})*)",
     re.IGNORECASE,
 )
 _PKT_LIST_RE = re.compile(
-    r"\b(?:packets|packet_references)\s*[:=]?\s*\[([0-9,\s]+)\]",
+    rf"\b{_PKT_LABEL}(?:\*\*|`)?\s*(?:[:=]\s*)?(?:\*\*|`)?\s*\[([0-9#,\s`\*]+)\]",
+    re.IGNORECASE,
+)
+_PACKET_WORD_RE = re.compile(r"\b(?:packets?|pkts?)\b", re.IGNORECASE)
+_INDEX_REF_RE = re.compile(
+    r"\bindex\s*(?:[:=]\s*)?(?:\*\*|`)?#?(\d+)(?!\.\d)(?!\s*[:\-]\d)(?:\*\*|`)?",
     re.IGNORECASE,
 )
 
 _DEFAULT_UNCERTAINTIES = [
-    "Network packet captures cannot confirm endpoint execution or host compromise without host/EDR logs.",
-    "Encrypted payloads (HTTPS/TLS, SSH, DoH) are not decrypted.",
+    "Passive PCAP telemetry lacks endpoint process/PID information and host/EDR logs, so malware execution or host compromise cannot be confirmed from PCAP evidence alone.",
+    "Encrypted HTTPS/TLS, SSH, and DoH payloads cannot be inspected without decryption; standard UDP/TCP port 53 DNS is plaintext and unencrypted.",
 ]
+
+_PLACEHOLDER_LIMITATION_TOKENS = {
+    "-",
+    "*",
+    "•",
+    "--",
+    "---",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "unknown",
+    "not applicable",
+    "not available",
+    "none available",
+}
+
+
+def clean_limitation_item(raw: str | None) -> str | None:
+    """Strip leading bullet markers and reject blank or placeholder-only limitation strings."""
+    if not isinstance(raw, str):
+        return None
+    normalized = _CONTROL_AND_BIDI_RE.sub("", raw.replace("\u00a0", " "))
+    item = re.sub(r"^\s*(?:[-*•—–]+|\d+[.)])\s*", "", normalized).strip()
+    if not item:
+        return None
+    unwrapped = item.strip(" \t\r\n*_`~").rstrip(".").strip().lower()
+    if not unwrapped or unwrapped in _PLACEHOLDER_LIMITATION_TOKENS:
+        return None
+    if not any(ch.isalnum() for ch in unwrapped):
+        return None
+    return item
+
+
+def clean_limitation_list(
+    items: list[str] | None,
+    *,
+    fallback_items: list[str] | None = None,
+) -> list[str]:
+    """Normalize, clean, and deduplicate limitations, falling back if none remain."""
+    result: list[str] = []
+    seen_exact: set[str] = set()
+    seen_host_edr = False
+    seen_encrypted = False
+    seen_dns_rcode = False
+
+    def _consume(candidates: list[str]) -> None:
+        nonlocal seen_host_edr, seen_encrypted, seen_dns_rcode
+        for raw in candidates:
+            item = clean_limitation_item(raw)
+            if not item:
+                continue
+            norm = " ".join(item.lower().split())
+            if norm in seen_exact:
+                continue
+
+            is_warning = item.startswith("[Grounding Warning:") or item.startswith("AI provider ")
+            is_generic_host = (
+                not is_warning
+                and ("host/edr" in norm or "endpoint process" in norm or "process/pid" in norm)
+                and (
+                    "endpoint execution" in norm
+                    or "malware execution" in norm
+                    or "host compromise" in norm
+                    or "compromise" in norm
+                )
+            )
+            is_generic_encrypted = (
+                not is_warning
+                and ("encrypt" in norm)
+                and ("tls" in norm or "https" in norm)
+            )
+            is_dns_rcode = not is_warning and "rcode" in norm and "dns" in norm
+
+            if is_generic_host:
+                if seen_host_edr:
+                    continue
+                seen_host_edr = True
+            if is_generic_encrypted:
+                if seen_encrypted:
+                    continue
+                seen_encrypted = True
+            if is_dns_rcode:
+                if seen_dns_rcode:
+                    continue
+                seen_dns_rcode = True
+
+            seen_exact.add(norm)
+            result.append(item)
+
+    _consume(items or [])
+    if not result:
+        _consume(list(_DEFAULT_UNCERTAINTIES) if fallback_items is None else fallback_items)
+    return result
 
 
 def sanitize_untrusted_text(value: str | None, *, max_length: int = 200) -> str | None:
@@ -126,12 +236,31 @@ def sanitize_evidence_bundle(bundle: EvidenceBundle) -> EvidenceBundle:
     )
 
 
-def format_untrusted_evidence_prompt(
+def _sample_evenly_records(items: list[PacketRecord], target_count: int) -> list[PacketRecord]:
+    """Select target_count evenly distributed records preserving chronological order."""
+    if target_count <= 0 or not items:
+        return []
+    if len(items) <= target_count:
+        return list(items)
+    if target_count == 1:
+        return [items[0]]
+    step = (len(items) - 1) / (target_count - 1)
+    chosen: list[int] = []
+    seen: set[int] = set()
+    for i in range(target_count):
+        pos = round(i * step)
+        if pos not in seen:
+            seen.add(pos)
+            chosen.append(pos)
+    return [items[pos] for pos in chosen]
+
+
+def fit_evidence_bundle_to_budget(
     bundle: EvidenceBundle,
     *,
     max_tokens_budget: int,
-) -> str:
-    """Serialize sanitized EvidenceBundle within token budget using untrusted delimiters."""
+) -> tuple[EvidenceBundle, str]:
+    """Fit sanitized EvidenceBundle into token budget while prioritizing packet evidence."""
     sanitized = sanitize_evidence_bundle(bundle)
     max_chars = max(512, max_tokens_budget * 4)
 
@@ -143,47 +272,125 @@ def format_untrusted_evidence_prompt(
     overhead = len(header) + len(footer)
     payload_budget = max(256, max_chars - overhead)
 
-    working = sanitized
-    rendered = json.dumps(working.model_dump(mode="json"), separators=(",", ":"))
+    def _dump(
+        candidate: EvidenceBundle,
+        *,
+        compact_refs: bool = False,
+        max_correlations: int | None = None,
+    ) -> str:
+        data = candidate.model_dump(mode="json", exclude_none=True)
+        if compact_refs:
+            allowed = set(candidate.retrieved_packet_indices)
+            for f_dict in data.get("findings", []):
+                refs = f_dict.get("packet_references")
+                if isinstance(refs, list) and refs:
+                    f_dict["packet_references"] = [r for r in refs if r in allowed]
+            for c_dict in data.get("correlations", []):
+                refs = c_dict.get("packet_references")
+                if isinstance(refs, list) and refs:
+                    c_dict["packet_references"] = [r for r in refs if r in allowed]
+        if max_correlations is not None and len(data.get("correlations", [])) > max_correlations:
+            data["correlations"] = data["correlations"][:max_correlations]
+        return json.dumps(data, separators=(",", ":"))
 
+    working = sanitized
+    compact_refs = False
+    max_correlations: int | None = None
+    rendered = _dump(working, compact_refs=compact_refs, max_correlations=max_correlations)
+
+    # 1. Trim lower-priority timeline/flow metadata and unretrieved packet_references lists
+    #    BEFORE reducing real retrieved packet evidence.
+    for limit in (10, 5, 0):
+        if len(rendered) <= payload_budget:
+            break
+        if len(working.timeline_highlights) > limit:
+            working = working.model_copy(
+                update={"timeline_highlights": working.timeline_highlights[:limit]}
+            )
+            rendered = _dump(working, compact_refs=compact_refs, max_correlations=max_correlations)
+
+    for limit in (10, 5, 0):
+        if len(rendered) <= payload_budget:
+            break
+        if len(working.top_flows) > limit:
+            working = working.model_copy(update={"top_flows": working.top_flows[:limit]})
+            rendered = _dump(working, compact_refs=compact_refs, max_correlations=max_correlations)
+
+    if len(rendered) > payload_budget and not compact_refs:
+        compact_refs = True
+        rendered = _dump(working, compact_refs=True, max_correlations=max_correlations)
+
+    # 2. Sample targeted_packets evenly to preserve coverage across all findings while keeping
+    #    actual packet records present (and capping verbose correlation lists if still over budget).
+    for limit in (20, 12, 8, 6):
+        if len(rendered) <= payload_budget:
+            break
+        if len(working.targeted_packets) > limit:
+            sampled = _sample_evenly_records(working.targeted_packets, limit)
+            working = working.model_copy(
+                update={
+                    "targeted_packets": sampled,
+                    "retrieved_packet_indices": sorted(p.packet_index for p in sampled),
+                }
+            )
+            rendered = _dump(working, compact_refs=True, max_correlations=max_correlations)
+
+    for corr_cap in (4, 2, 0):
+        if len(rendered) <= payload_budget:
+            break
+        if len(working.correlations) > corr_cap:
+            max_correlations = corr_cap
+            rendered = _dump(working, compact_refs=True, max_correlations=max_correlations)
+
+    for limit in (4, 2, 1):
+        if len(rendered) <= payload_budget:
+            break
+        if len(working.targeted_packets) > limit:
+            sampled = _sample_evenly_records(working.targeted_packets, limit)
+            working = working.model_copy(
+                update={
+                    "targeted_packets": sampled,
+                    "retrieved_packet_indices": sorted(p.packet_index for p in sampled),
+                }
+            )
+            rendered = _dump(working, compact_refs=True, max_correlations=max_correlations)
+
+    # 3. Last resort only (e.g., extremely tight budgets where even 1 packet exceeds budget).
     if len(rendered) > payload_budget and working.targeted_packets:
         working = working.model_copy(
-            update={"targeted_packets": working.targeted_packets[:10]}
+            update={"targeted_packets": [], "retrieved_packet_indices": []}
         )
-        rendered = json.dumps(working.model_dump(mode="json"), separators=(",", ":"))
-
-    if len(rendered) > payload_budget and working.timeline_highlights:
-        working = working.model_copy(
-            update={"timeline_highlights": working.timeline_highlights[:10]}
-        )
-        rendered = json.dumps(working.model_dump(mode="json"), separators=(",", ":"))
-
-    if len(rendered) > payload_budget and working.top_flows:
-        working = working.model_copy(update={"top_flows": working.top_flows[:5]})
-        rendered = json.dumps(working.model_dump(mode="json"), separators=(",", ":"))
-
-    while len(rendered) > payload_budget and (
-        working.targeted_packets or working.timeline_highlights or working.top_flows
-    ):
-        if working.targeted_packets:
-            working = working.model_copy(update={"targeted_packets": []})
-        elif working.timeline_highlights:
-            working = working.model_copy(update={"timeline_highlights": []})
-        else:
-            working = working.model_copy(update={"top_flows": []})
-        rendered = json.dumps(working.model_dump(mode="json"), separators=(",", ":"))
+        rendered = _dump(working, compact_refs=True, max_correlations=max_correlations)
 
     if len(rendered) > payload_budget:
         compact = {
             "analysis_id": working.analysis_id,
             "filename": working.filename,
-            "summary": working.summary.model_dump(mode="json"),
+            "file_size_bytes": working.file_size_bytes,
+            "capture_start": working.capture_start,
+            "capture_end": working.capture_end,
+            "summary": working.summary.model_dump(mode="json", exclude_none=True),
             "finding_ids": [f.finding_id for f in working.findings],
+            "known_ips": working.known_ips,
+            "retrieved_packet_indices": [],
             "stage_names": [s.stage_name for s in working.stages],
         }
         rendered = json.dumps(compact, separators=(",", ":"))[:payload_budget]
 
-    return f"{header}{rendered}{footer}"
+    return working, f"{header}{rendered}{footer}"
+
+
+def format_untrusted_evidence_prompt(
+    bundle: EvidenceBundle,
+    *,
+    max_tokens_budget: int,
+) -> str:
+    """Serialize sanitized EvidenceBundle within token budget using untrusted delimiters."""
+    _, rendered = fit_evidence_bundle_to_budget(
+        bundle,
+        max_tokens_budget=max_tokens_budget,
+    )
+    return rendered
 
 
 def _valid_ipv4(candidate: str) -> str | None:
@@ -225,13 +432,18 @@ def _collect_known_ips(bundle: EvidenceBundle) -> set[str]:
 
 def _extract_packet_refs_from_text(text: str) -> set[int]:
     refs: set[int] = set()
-    for match in _SINGLE_PKT_RE.findall(text):
-        refs.add(int(match))
+    for match in _PKT_MENTION_RE.findall(text):
+        for num in re.findall(r"\d+", match):
+            refs.add(int(num))
     for match in _PKT_LIST_RE.findall(text):
         for token in match.split(","):
-            token = token.strip()
+            token = token.strip(" \t\r\n*`#")
             if token.isdigit():
                 refs.add(int(token))
+    for line in text.splitlines():
+        if _PACKET_WORD_RE.search(line):
+            for num in _INDEX_REF_RE.findall(line):
+                refs.add(int(num))
     return refs
 
 

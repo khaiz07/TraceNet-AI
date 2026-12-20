@@ -7,6 +7,7 @@ import pytest
 from scapy.all import (  # type: ignore[import-untyped]
     DNS,
     DNSQR,
+    DNSRR,
     Ether,
     ICMP,
     IP,
@@ -359,3 +360,151 @@ def test_insufficient_evidence_missing_analysis_and_no_duplicates(
     assert sum_resp.json()["total_findings"] == 1
     assert sum_resp.json()["highest_severity"] in {"Medium", "High", "Critical"}
     assert sum_resp.json()["overall_risk_score"] > 0
+
+
+def test_dns_responses_from_resolver_are_not_counted_as_queries(
+    detection_client: tuple[TestClient, Settings],
+    tmp_path: Path,
+) -> None:
+    """Verify QR=1 DNS responses from a resolver across multiple clients never trigger query alerts."""
+    client, _ = detection_client
+    resolver_ip = "192.0.2.53"
+    client_one = "192.0.2.11"
+    client_two = "192.0.2.12"
+    packets = []
+
+    # Two clients each send 15 queries (< 20 threshold); resolver sends 30 responses (>= 20 total).
+    for idx in range(15):
+        for c_idx, src_ip in enumerate((client_one, client_two)):
+            qname = f"host{idx}.example.org"
+            sport = 51000 + idx * 10 + c_idx
+            q_pkt = (
+                _ip_pkt(src_ip, resolver_ip)
+                / UDP(sport=sport, dport=53)
+                / DNS(id=100 + idx * 2 + c_idx, qr=0, rd=1, qd=DNSQR(qname=qname, qtype="A"))
+            )
+            q_pkt.time = 1700001200.0 + idx * 0.2 + c_idx * 0.05
+            r_pkt = (
+                _ip_pkt(resolver_ip, src_ip)
+                / UDP(sport=53, dport=sport)
+                / DNS(
+                    id=100 + idx * 2 + c_idx,
+                    qr=1,
+                    aa=1,
+                    rd=1,
+                    ra=1,
+                    qd=DNSQR(qname=qname, qtype="A"),
+                    an=DNSRR(rrname=qname, type="A", ttl=60, rdata="93.184.216.34"),
+                )
+            )
+            r_pkt.time = q_pkt.time + 0.01
+            packets.extend([q_pkt, r_pkt])
+
+    analysis_id = _upload_packets(client, tmp_path, "dns_resolver_normal.pcap", packets)
+
+    # Extracted packets preserve QR flag (0=query, 1=response)
+    pkt_resp = client.get(f"/api/pcap/{analysis_id}/packets?limit=100")
+    assert pkt_resp.status_code == 200
+    pkt_items = pkt_resp.json()["packets"]
+    assert pkt_items[0]["dns_qr"] == 0
+    assert pkt_items[1]["dns_qr"] == 1
+
+    # Neither client nor the resolver (30 responses) triggers any DNS anomaly
+    det_resp = client.get(f"/api/detections/{analysis_id}")
+    assert det_resp.status_code == 200
+    dns_findings = [f for f in det_resp.json()["findings"] if f["category"] == "dns_anomaly"]
+    assert dns_findings == []
+
+    # Investigation timeline does not classify DNS responses as DNS queries
+    tl_resp = client.get(f"/api/investigations/{analysis_id}/timeline")
+    assert tl_resp.status_code == 200
+    events = tl_resp.json()["events"]
+    resolver_events = [e for e in events if e["src_ip"] == resolver_ip]
+    assert all(e["event_category"] != "dns_query" for e in resolver_events)
+    assert any(e["event_category"] == "dns_response" for e in resolver_events)
+
+
+def test_genuine_high_frequency_dns_client_flagged_while_resolver_excluded(
+    detection_client: tuple[TestClient, Settings],
+    tmp_path: Path,
+) -> None:
+    """Flag genuine high-frequency DNS client (QR=0) and exclude resolver responses (QR=1)."""
+    client, _ = detection_client
+    resolver_ip = "198.51.100.53"
+    burst_client = "198.51.100.21"
+    quiet_client = "198.51.100.22"
+    packets = []
+
+    # Burst client: 25 queries (>= 20 threshold); quiet client: 10 queries (< 20 threshold).
+    # Resolver responds (QR=1) to all 35 queries (35 responses total), including a long query echo.
+    long_label = "a9f3k2m8q7z1x4p0w9v6n3c5b8l0r2t4y7u1i6o9"
+    for idx in range(25):
+        qname = (
+            f"{long_label}.{idx}.tunnel.example.net"
+            if idx == 0
+            else f"svc-{idx}.internal.example.net"
+        )
+        sport = 52000 + idx
+        q_pkt = (
+            _ip_pkt(burst_client, resolver_ip)
+            / UDP(sport=sport, dport=53)
+            / DNS(id=200 + idx, qr=0, rd=1, qd=DNSQR(qname=qname, qtype="A"))
+        )
+        q_pkt.time = 1700001300.0 + idx * 0.1
+        r_pkt = (
+            _ip_pkt(resolver_ip, burst_client)
+            / UDP(sport=53, dport=sport)
+            / DNS(
+                id=200 + idx,
+                qr=1,
+                rd=1,
+                ra=1,
+                qd=DNSQR(qname=qname, qtype="A"),
+                an=DNSRR(rrname=qname, type="A", ttl=60, rdata="198.51.100.80"),
+            )
+        )
+        r_pkt.time = q_pkt.time + 0.01
+        packets.extend([q_pkt, r_pkt])
+
+    for idx in range(10):
+        qname = f"quiet-{idx}.example.net"
+        sport = 53000 + idx
+        q_pkt = (
+            _ip_pkt(quiet_client, resolver_ip)
+            / UDP(sport=sport, dport=53)
+            / DNS(id=300 + idx, qr=0, rd=1, qd=DNSQR(qname=qname, qtype="A"))
+        )
+        q_pkt.time = 1700001310.0 + idx * 0.1
+        r_pkt = (
+            _ip_pkt(resolver_ip, quiet_client)
+            / UDP(sport=53, dport=sport)
+            / DNS(
+                id=300 + idx,
+                qr=1,
+                rd=1,
+                ra=1,
+                qd=DNSQR(qname=qname, qtype="A"),
+                an=DNSRR(rrname=qname, type="A", ttl=60, rdata="198.51.100.81"),
+            )
+        )
+        r_pkt.time = q_pkt.time + 0.01
+        packets.extend([q_pkt, r_pkt])
+
+    analysis_id = _upload_packets(client, tmp_path, "dns_mixed_clients.pcap", packets)
+    det_resp = client.get(f"/api/detections/{analysis_id}")
+    assert det_resp.status_code == 200
+    dns_findings = [f for f in det_resp.json()["findings"] if f["category"] == "dns_anomaly"]
+
+    # Resolver and quiet client must never be flagged
+    flagged_sources = {f["src_ip"] for f in dns_findings}
+    assert resolver_ip not in flagged_sources
+    assert quiet_client not in flagged_sources
+    assert flagged_sources == {burst_client}
+
+    high_freq = [
+        f for f in dns_findings if f["detection_name"] == "High-Frequency DNS Query Activity"
+    ]
+    assert len(high_freq) == 1
+    assert high_freq[0]["src_ip"] == burst_client
+    assert high_freq[0]["dst_ip"] == resolver_ip
+    assert "25 DNS queries" in high_freq[0]["evidence_summary"]

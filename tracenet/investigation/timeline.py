@@ -85,6 +85,8 @@ def _describe_notable_packet(pkt: PacketRecord) -> tuple[str, str] | None:
 
     if pkt.dns_query:
         qtype = f" ({pkt.dns_qtype})" if pkt.dns_qtype else ""
+        if pkt.dns_qr == 1:
+            return "dns_response", f"DNS response for {pkt.dns_query}{qtype}"
         return "dns_query", f"DNS query for {pkt.dns_query}{qtype}"
 
     if (

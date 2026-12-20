@@ -123,7 +123,7 @@ def test_gemini_request_and_response_parsing() -> None:
 
     config = AIConfig(
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         api_key=SecretStr("AIza-test-gemini-secret"),
         allow_external_llm=True,
     )
@@ -132,7 +132,7 @@ def test_gemini_request_and_response_parsing() -> None:
 
     assert (
         captured["url"]
-        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
     )
     assert "AIza-test-gemini-secret" not in captured["url"]
     assert captured["key_header"] == "AIza-test-gemini-secret"
@@ -315,12 +315,155 @@ def test_invalid_configuration_and_provider_errors() -> None:
         net_fail_provider.generate("s", "u")
 
 
-def test_settings_integration_preserves_existing_defaults() -> None:
+def test_settings_integration_preserves_existing_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify Settings includes AIConfig without breaking Phase 1-4 defaults."""
-    settings = Settings()
+    for env_key in (
+        "TRACENET_AI_CONFIG__PROVIDER",
+        "TRACENET_AI_CONFIG__MODEL",
+        "TRACENET_AI_CONFIG__ALLOW_EXTERNAL_LLM",
+        "TRACENET_AI_CONFIG__API_KEY",
+        "TRACENET_AI_CONFIG__BASE_URL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    settings = Settings(_env_file=None)
     assert settings.app_name == "TraceNet AI"
     assert settings.api_port == 8000
     assert settings.ai_config.provider == "none"
+    assert settings.ai_config.model == "deterministic"
     assert settings.ai_config.allow_external_llm is False
     assert settings.detection_thresholds.port_scan_min_unique_ports == 15
     assert settings.correlation_config.temporal_proximity_seconds == 300.0
+
+
+def test_nested_env_vars_populate_ai_config_and_select_gemini(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify TRACENET_AI_CONFIG__* env vars populate nested AIConfig and select GeminiProvider."""
+    from tracenet.ai.providers import GeminiProvider
+
+    dummy_key = "AIza-nested-env-regression-key"
+    monkeypatch.setenv("TRACENET_AI_CONFIG__PROVIDER", "gemini")
+    monkeypatch.setenv("TRACENET_AI_CONFIG__MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("TRACENET_AI_CONFIG__ALLOW_EXTERNAL_LLM", "true")
+    monkeypatch.setenv("TRACENET_AI_CONFIG__API_KEY", dummy_key)
+
+    loaded = Settings()
+    assert loaded.ai_config.provider == "gemini"
+    assert loaded.ai_config.model == "gemini-3.5-flash-lite"
+    assert loaded.ai_config.allow_external_llm is True
+    assert loaded.ai_config.api_key is not None
+    assert loaded.ai_config.api_key.get_secret_value() == dummy_key
+    assert dummy_key not in repr(loaded)
+    assert dummy_key not in repr(loaded.ai_config)
+
+    selected = create_llm_provider(loaded.ai_config)
+    assert isinstance(selected, GeminiProvider)
+    assert selected.is_fallback is False
+    assert selected.model_name == "gemini-3.5-flash-lite"
+
+    # When TRACENET_AI_CONFIG__MODEL is omitted, Gemini resolves to gemini-3.5-flash-lite
+    monkeypatch.delenv("TRACENET_AI_CONFIG__MODEL")
+    default_gemini = Settings()
+    assert default_gemini.ai_config.provider == "gemini"
+    assert default_gemini.ai_config.model == "gemini-3.5-flash-lite"
+
+
+def test_gemini_transient_retry_on_429_503_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bounded retries recover from 429/503/timeout while failing fast on 401/404."""
+    from tracenet.ai import providers as providers_mod
+
+    recorded_sleeps: list[float] = []
+    monkeypatch.setattr(providers_mod, "_retry_sleep", lambda s: recorded_sleeps.append(s))
+
+    cfg = AIConfig(
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIza-retry-test-key"),
+        allow_external_llm=True,
+    )
+
+    # 1. Recover after 429 (Retry-After: 2) and 503 -> succeeds on 3rd sequential attempt
+    attempts_1 = 0
+
+    def handler_429_503_ok(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_1
+        del request
+        attempts_1 += 1
+        if attempts_1 == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"}, text="Rate limited")
+        if attempts_1 == 2:
+            return httpx.Response(503, text="Temporarily overloaded")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "internal reasoning", "thought": True},
+                                {"text": "Final grounded Gemini summary."},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    p1 = create_llm_provider(cfg, transport=httpx.MockTransport(handler_429_503_ok))
+    resp1 = p1.generate("Sys", "User")
+    assert attempts_1 == 3
+    assert recorded_sleeps == [2.0, 1.0]
+    assert resp1.content == "Final grounded Gemini summary."
+    assert resp1.is_fallback is False
+
+    # 2. Recover after ReadTimeout on attempt 1
+    recorded_sleeps.clear()
+    attempts_2 = 0
+
+    def handler_timeout_ok(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_2
+        attempts_2 += 1
+        if attempts_2 == 1:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Recovered after timeout."}]}}]},
+        )
+
+    p2 = create_llm_provider(cfg, transport=httpx.MockTransport(handler_timeout_ok))
+    resp2 = p2.generate("Sys", "User")
+    assert attempts_2 == 2
+    assert recorded_sleeps == [0.5]
+    assert resp2.content == "Recovered after timeout."
+
+    # 3. Non-transient 404 fails immediately with 0 retries, and missing parts reports finishReason
+    recorded_sleeps.clear()
+    attempts_3 = 0
+
+    def handler_404(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_3
+        del request
+        attempts_3 += 1
+        return httpx.Response(404, text="Not found")
+
+    p3 = create_llm_provider(cfg, transport=httpx.MockTransport(handler_404))
+    with pytest.raises(AIProviderRequestError) as exc_404:
+        p3.generate("Sys", "User")
+    assert attempts_3 == 1
+    assert recorded_sleeps == []
+    assert "HTTP 404" in str(exc_404.value)
+
+    p_max = create_llm_provider(
+        cfg,
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"candidates": [{"finishReason": "MAX_TOKENS"}]})
+        ),
+    )
+    with pytest.raises(AIProviderRequestError) as exc_max:
+        p_max.generate("Sys", "User")
+    assert "finishReason=MAX_TOKENS" in str(exc_max.value)

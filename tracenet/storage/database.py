@@ -78,6 +78,7 @@ class InvestigationStore:
                     tcp_flags TEXT,
                     dns_query TEXT,
                     dns_qtype TEXT,
+                    dns_qr INTEGER,
                     http_metadata_json TEXT,
                     FOREIGN KEY (analysis_id) REFERENCES analyses(analysis_id) ON DELETE CASCADE
                 );
@@ -239,6 +240,13 @@ class InvestigationStore:
                     "ADD COLUMN classification_status TEXT NOT NULL DEFAULT 'Observed Activity'"
                 )
 
+            packet_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(packets)").fetchall()
+            }
+            if "dns_qr" not in packet_cols:
+                conn.execute("ALTER TABLE packets ADD COLUMN dns_qr INTEGER")
+
     def save_analysis(
         self,
         *,
@@ -278,8 +286,8 @@ class InvestigationStore:
                     INSERT INTO packets (
                         analysis_id, packet_index, timestamp, src_ip, dst_ip,
                         src_port, dst_port, protocol, packet_size, tcp_flags,
-                        dns_query, dns_qtype, http_metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        dns_query, dns_qtype, dns_qr, http_metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -295,6 +303,7 @@ class InvestigationStore:
                             pkt.tcp_flags,
                             pkt.dns_query,
                             pkt.dns_qtype,
+                            pkt.dns_qr,
                             pkt.http_metadata.model_dump_json()
                             if pkt.http_metadata is not None
                             else None,
@@ -353,6 +362,15 @@ class InvestigationStore:
                 (analysis_id,),
             ).fetchall()
 
+            ts_row = conn.execute(
+                """
+                SELECT MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts
+                FROM packets
+                WHERE analysis_id = ?
+                """,
+                (analysis_id,),
+            ).fetchone()
+
         summary = TrafficSummary.model_validate_json(row["summary_json"])
         flows = [
             FlowRecord(
@@ -368,11 +386,19 @@ class InvestigationStore:
             )
             for f in flow_rows
         ]
+        capture_start = ts_row["min_ts"] if ts_row is not None else None
+        capture_end = ts_row["max_ts"] if ts_row is not None else None
+        if capture_start is None and flows:
+            capture_start = min(f.first_seen for f in flows)
+        if capture_end is None and flows:
+            capture_end = max(f.last_seen for f in flows)
         return PcapSummaryResponse(
             analysis_id=row["analysis_id"],
             filename=row["filename"],
             file_size_bytes=row["file_size_bytes"],
             created_at=row["created_at"],
+            capture_start=capture_start,
+            capture_end=capture_end,
             summary=summary,
             flow_count=len(flows),
             flows=flows,
@@ -393,6 +419,7 @@ class InvestigationStore:
             tcp_flags=row["tcp_flags"],
             dns_query=row["dns_query"],
             dns_qtype=row["dns_qtype"],
+            dns_qr=row["dns_qr"] if "dns_qr" in row.keys() else None,
             http_metadata=(
                 HttpMetadata.model_validate(json.loads(row["http_metadata_json"]))
                 if row["http_metadata_json"]
@@ -420,7 +447,7 @@ class InvestigationStore:
                 """
                 SELECT packet_index, timestamp, src_ip, dst_ip, src_port, dst_port,
                        protocol, packet_size, tcp_flags, dns_query, dns_qtype,
-                       http_metadata_json
+                       dns_qr, http_metadata_json
                 FROM packets
                 WHERE analysis_id = ?
                 ORDER BY packet_index ASC
@@ -465,7 +492,7 @@ class InvestigationStore:
                     f"""
                     SELECT packet_index, timestamp, src_ip, dst_ip, src_port, dst_port,
                            protocol, packet_size, tcp_flags, dns_query, dns_qtype,
-                           http_metadata_json
+                           dns_qr, http_metadata_json
                     FROM packets
                     WHERE analysis_id = ? AND packet_index IN ({placeholders})
                     ORDER BY packet_index ASC

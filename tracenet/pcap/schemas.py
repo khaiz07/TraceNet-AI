@@ -31,6 +31,7 @@ class PacketRecord(BaseModel):
     tcp_flags: str | None = None
     dns_query: str | None = None
     dns_qtype: str | None = None
+    dns_qr: int | None = None
     http_metadata: HttpMetadata | None = None
 
 
@@ -97,6 +98,8 @@ class PcapSummaryResponse(BaseModel):
     filename: str
     file_size_bytes: int
     created_at: str
+    capture_start: str | None = None
+    capture_end: str | None = None
     summary: TrafficSummary
     flow_count: int
     flows: list[FlowRecord] = Field(default_factory=list)

@@ -79,21 +79,25 @@ def upload_pcap(
         ) from exc
 
     created_at = datetime.now(timezone.utc).isoformat()
-    store = _get_store(settings)
-    store.save_analysis(
-        analysis_id=analysis_id,
-        filename=safe_original_name,
-        stored_path=saved_path,
-        file_size_bytes=file_size,
-        created_at=created_at,
-        packets=packets,
-        summary=summary,
-        flows=flows,
-    )
-    findings = DetectionEngine(thresholds=settings.detection_thresholds).analyze(
-        store, analysis_id
-    )
-    store.save_findings(analysis_id, findings)
+    try:
+        store = _get_store(settings)
+        store.save_analysis(
+            analysis_id=analysis_id,
+            filename=safe_original_name,
+            stored_path=saved_path,
+            file_size_bytes=file_size,
+            created_at=created_at,
+            packets=packets,
+            summary=summary,
+            flows=flows,
+        )
+        findings = DetectionEngine(thresholds=settings.detection_thresholds).analyze(
+            store, analysis_id
+        )
+        store.save_findings(analysis_id, findings)
+    except Exception:
+        saved_path.unlink(missing_ok=True)
+        raise
 
     return PcapUploadResponse(
         analysis_id=analysis_id,

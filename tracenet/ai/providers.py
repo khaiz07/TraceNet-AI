@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 import re
+import time
 from typing import Any
 
 import httpx
@@ -11,6 +12,8 @@ from tracenet.ai.schemas import LLMResponse
 
 _ANTHROPIC_VERSION = "2023-06-01"
 _DEFAULT_ANTHROPIC_MAX_TOKENS = 1024
+_TRANSIENT_HTTP_STATUSES = {429, 502, 503, 504}
+_MAX_TRANSIENT_ATTEMPTS = 3
 _AUTH_HEADER_RE = re.compile(
     r"(Bearer\s+)[A-Za-z0-9._\-]+",
     re.IGNORECASE,
@@ -82,6 +85,22 @@ class DeterministicFallbackProvider(LLMProvider):
         )
 
 
+def _retry_sleep(seconds: float) -> None:
+    """Sleep helper for bounded sequential retry backoff."""
+    time.sleep(seconds)
+
+
+def _compute_retry_delay(attempt_index: int, response: httpx.Response | None = None) -> float:
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.1, min(float(retry_after.strip()), 3.0))
+            except ValueError:
+                pass
+    return 0.5 * (2**attempt_index)
+
+
 class _BaseHttpProvider(LLMProvider):
     """Shared lightweight HTTPX transport and secret-safe error handling."""
 
@@ -131,19 +150,41 @@ class _BaseHttpProvider(LLMProvider):
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         secrets = self._secrets_list()
-        try:
-            with httpx.Client(
-                timeout=self.config.timeout_seconds,
-                transport=self._transport,
-            ) as client:
-                response = client.post(url, headers=headers, json=payload)
-        except httpx.HTTPError as exc:
-            safe_msg = _redact_secrets(
-                f"HTTP request to '{self.provider_name}' failed: {exc}",
-                secrets,
-            )
-            raise AIProviderRequestError(safe_msg) from exc
+        response: httpx.Response | None = None
 
+        with httpx.Client(
+            timeout=self.config.timeout_seconds,
+            transport=self._transport,
+        ) as client:
+            for attempt in range(_MAX_TRANSIENT_ATTEMPTS):
+                try:
+                    response = client.post(url, headers=headers, json=payload)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    if attempt < _MAX_TRANSIENT_ATTEMPTS - 1:
+                        _retry_sleep(_compute_retry_delay(attempt))
+                        continue
+                    safe_msg = _redact_secrets(
+                        f"HTTP request to '{self.provider_name}' failed after "
+                        f"{_MAX_TRANSIENT_ATTEMPTS} attempt(s): {exc}",
+                        secrets,
+                    )
+                    raise AIProviderRequestError(safe_msg) from exc
+                except httpx.HTTPError as exc:
+                    safe_msg = _redact_secrets(
+                        f"HTTP request to '{self.provider_name}' failed: {exc}",
+                        secrets,
+                    )
+                    raise AIProviderRequestError(safe_msg) from exc
+
+                if (
+                    response.status_code in _TRANSIENT_HTTP_STATUSES
+                    and attempt < _MAX_TRANSIENT_ATTEMPTS - 1
+                ):
+                    _retry_sleep(_compute_retry_delay(attempt, response))
+                    continue
+                break
+
+        assert response is not None
         if response.status_code >= 400:
             body_preview = response.text[:300]
             safe_msg = _redact_secrets(
@@ -250,7 +291,8 @@ class GeminiProvider(_BaseHttpProvider):
 
     def generate(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         api_key = self._secret_value(required=True)
-        url = f"{self._base_url}/models/{self.model_name}:generateContent"
+        model_id = self.model_name.removeprefix("models/")
+        url = f"{self._base_url}/models/{model_id}:generateContent"
         headers = {
             "x-goog-api-key": str(api_key),
             "Content-Type": "application/json",
@@ -264,21 +306,38 @@ class GeminiProvider(_BaseHttpProvider):
 
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
-            raise AIProviderRequestError("Gemini response missing 'candidates'.")
+            block_reason = (
+                data.get("promptFeedback", {}).get("blockReason")
+                if isinstance(data.get("promptFeedback"), dict)
+                else None
+            )
+            detail = f" (blockReason={block_reason})" if block_reason else ""
+            raise AIProviderRequestError(f"Gemini response missing 'candidates'{detail}.")
         first_candidate = candidates[0] if isinstance(candidates[0], dict) else {}
+        finish_reason = first_candidate.get("finishReason")
         content_obj = first_candidate.get("content")
         parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
         if not isinstance(parts, list) or not parts:
-            raise AIProviderRequestError("Gemini response missing 'content.parts'.")
+            detail = f" (finishReason={finish_reason})" if finish_reason else ""
+            raise AIProviderRequestError(f"Gemini response missing 'content.parts'{detail}.")
 
         texts = [
             p.get("text", "")
             for p in parts
-            if isinstance(p, dict) and isinstance(p.get("text"), str)
+            if isinstance(p, dict)
+            and isinstance(p.get("text"), str)
+            and not p.get("thought")
         ]
+        if not texts:
+            texts = [
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
         combined = "\n".join(t.strip() for t in texts if t.strip()).strip()
         if not combined:
-            raise AIProviderRequestError("Gemini response contained empty text.")
+            detail = f" (finishReason={finish_reason})" if finish_reason else ""
+            raise AIProviderRequestError(f"Gemini response contained empty text{detail}.")
 
         raw_usage = data.get("usageMetadata")
         usage = _extract_int_usage(

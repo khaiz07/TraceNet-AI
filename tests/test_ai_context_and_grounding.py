@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from scapy.all import (  # type: ignore[import-untyped]
+    ARP,
     DNS,
     DNSQR,
     Ether,
@@ -238,11 +239,296 @@ def test_context_limits_and_large_capture_targeted_loading(
     bundle, prompt_text = builder.build_prompt_context(analysis_id)
 
     assert len(bundle.targeted_packets) <= 6
+    assert bundle.retrieved_packet_indices == sorted(p.packet_index for p in bundle.targeted_packets)
     assert len(prompt_text) <= 400 * 4
     assert len(bundle.findings) >= 1
+
+    # Under default token budget, full retrieved_packet_indices list is serialized into prompt_text
+    _, full_prompt_text = EvidenceContextBuilder(
+        store, AIConfig(max_evidence_packets=6)
+    ).build_prompt_context(analysis_id)
+    assert '"retrieved_packet_indices":[' in full_prompt_text
 
     # Missing analysis_id and missing finding_id raise explicit lookup errors
     with pytest.raises(AnalysisNotFoundError):
         builder.build("missing_analysis_id")
     with pytest.raises(FindingNotFoundError):
         builder.build(analysis_id, target_finding_id="fnd_missing00000000")
+
+
+def test_flow_highlight_arp_packets_retained_and_grounded(tmp_path: Path) -> None:
+    """Flow-referenced ARP packets #1 and #2 are retrieved within budget and pass grounding."""
+    packets = []
+
+    arp1 = Ether(src="00:11:22:33:44:55", dst="ff:ff:ff:ff:ff:ff") / ARP(
+        psrc="10.10.10.49", pdst="10.10.10.251"
+    )
+    arp1.time = 1700080000.0
+    arp2 = Ether(src="66:77:88:99:aa:bb", dst="00:11:22:33:44:55") / ARP(
+        op=2, psrc="10.10.10.251", pdst="10.10.10.49"
+    )
+    arp2.time = 1700080000.1
+    packets.extend([arp1, arp2])
+
+    # Followed by 10 TCP SYN/ACK packets (0 findings) creating packet & flow highlights
+    for i in range(10):
+        syn = _ip_pkt("10.10.10.49", "10.10.10.251") / TCP(
+            sport=55000 + i, dport=631, flags="S"
+        )
+        syn.time = 1700080001.0 + i * 0.2
+        packets.append(syn)
+
+    store, analysis_id = _persist_synthetic_capture(
+        tmp_path, "arp_then_tcp.pcap", packets, analysis_id="aid_arp_flow"
+    )
+    assert store.get_findings(analysis_id) == []
+
+    # Default max_evidence_packets=40 easily retains both packet highlights and ARP flow packets #1, #2
+    bundle = EvidenceContextBuilder(store, AIConfig(max_evidence_packets=40)).build(analysis_id)
+    retrieved_indices = [p.packet_index for p in bundle.targeted_packets]
+    assert retrieved_indices == sorted(retrieved_indices)
+    assert len(retrieved_indices) == len(set(retrieved_indices)) <= 40
+    assert 1 in retrieved_indices
+    assert 2 in retrieved_indices
+
+    validator = GroundingValidator(bundle)
+    good = validator.validate(
+        "Observed ARP activity between 10.10.10.49 and 10.10.10.251 in packet #1 and packet #2."
+    )
+    assert good.is_valid is True
+    assert good.valid_packet_refs == [1, 2]
+    assert good.warnings == []
+
+    # Genuinely unsupported references must still be flagged strictly
+    bad = validator.validate("Packet #9999 shows unrelated activity.")
+    assert bad.is_valid is False
+    assert bad.ungrounded_packet_refs == [9999]
+
+    # Tight budget: existing packet-highlight priority and cap remain intact
+    tight_bundle = EvidenceContextBuilder(store, AIConfig(max_evidence_packets=5)).build(
+        analysis_id
+    )
+    assert len(tight_bundle.targeted_packets) == 5
+
+
+def test_natural_language_packet_reference_extraction_and_validation(tmp_path: Path) -> None:
+    """Extract plural/grouped packet citations while excluding ports/IPs and catching fakes."""
+    packets = [
+        _ip_pkt("10.10.10.49", "10.10.10.251") / TCP(sport=55000 + i, dport=631, flags="S")
+        for i in range(12)
+    ]
+    for i, pkt in enumerate(packets):
+        pkt.time = 1700090000.0 + i * 0.1
+
+    store, analysis_id = _persist_synthetic_capture(
+        tmp_path, "nl_refs.pcap", packets, analysis_id="aid_nl_refs"
+    )
+    bundle = EvidenceContextBuilder(store, AIConfig(max_evidence_packets=40)).build(analysis_id)
+    validator = GroundingValidator(bundle)
+
+    # All six references [1, 2, 3, 6, 9, 11] extracted; port 631 and IPv4 10.10.10.49 ignored
+    gemini_like_text = (
+        "Observed ARP traffic (packets 1, 2) involving 10.10.10.49 and 10.10.10.251. "
+        "Packet 3 shows port 631 SYN. Packet 6 shows an HTTP POST. "
+        "Packets 9 and 11 show responses from packets 10.10.10.251."
+    )
+    valid_res = validator.validate(gemini_like_text)
+    assert valid_res.is_valid is True
+    assert valid_res.valid_packet_refs == [1, 2, 3, 6, 9, 11]
+    assert valid_res.ungrounded_packet_refs == []
+    assert valid_res.warnings == []
+    assert 631 not in valid_res.valid_packet_refs
+    assert 631 not in valid_res.ungrounded_packet_refs
+
+    # Ampersand and bracketed packet lists both work
+    amp_and_list = validator.validate("See pkts 4 & 5 and packet_references: [1, 2].")
+    assert amp_and_list.is_valid is True
+    assert amp_and_list.valid_packet_refs == [1, 2, 4, 5]
+
+    # Unsupported plural references must be flagged strictly
+    plural_fake = validator.validate("Packets 9998 and 9999 show malicious activity.")
+    assert plural_fake.is_valid is False
+    assert plural_fake.ungrounded_packet_refs == [9998, 9999]
+    assert len(plural_fake.warnings) == 1
+
+    # Mixed valid and invalid references identify exact invalid refs
+    mixed = validator.validate("Review packets 1, 2 and Packets 9 and 9999.")
+    assert mixed.is_valid is False
+    assert mixed.valid_packet_refs == [1, 2, 9]
+    assert mixed.ungrounded_packet_refs == [9999]
+    assert len(mixed.warnings) == 1
+
+    # Markdown-formatted packet citations (backticks, bold labels, spaces, (s)) are strictly validated
+    md_valid = validator.validate(
+        "**Packet References:** [1, 2] and `packet_index`: 3 plus packet(s) #6 and Packets (**9**, 11)."
+    )
+    assert md_valid.is_valid is True
+    assert md_valid.valid_packet_refs == [1, 2, 3, 6, 9, 11]
+
+    md_invalid = validator.validate("**Packet References:** [1, 9999] and `packet_index`: 8888.")
+    assert md_invalid.is_valid is False
+    assert md_invalid.valid_packet_refs == [1]
+    assert md_invalid.ungrounded_packet_refs == [8888, 9999]
+
+
+def test_dns_findings_preserve_retrieved_packet_evidence_under_default_budget(tmp_path: Path) -> None:
+    """Ensure 2-finding DNS captures retain representative packets within default 3000-token budget."""
+    import json
+    from scapy.all import DNS, DNSQR, DNSRR, UDP  # type: ignore[import-untyped]
+    from tracenet.ai.assistant import _build_evidence_based_limitations
+
+    packets = []
+    # Two clients x 75 DNS queries + 150 resolver responses = 300 packets (mirroring real scenario)
+    for idx in range(75):
+        for c_idx, client_ip in enumerate(("10.42.10.21", "10.42.10.22")):
+            qname = f"service-{idx}.corp.example.test"
+            sport = 50000 + idx * 2 + c_idx
+            q_pkt = (
+                _ip_pkt(client_ip, "10.42.20.53")
+                / UDP(sport=sport, dport=53)
+                / DNS(id=idx * 2 + c_idx, qr=0, rd=1, qd=DNSQR(qname=qname, qtype="A"))
+            )
+            q_pkt.time = 1700300000.0 + idx * 0.2 + c_idx * 0.01
+            r_pkt = (
+                _ip_pkt("10.42.20.53", client_ip)
+                / UDP(sport=53, dport=sport)
+                / DNS(
+                    id=idx * 2 + c_idx,
+                    qr=1,
+                    rd=1,
+                    ra=1,
+                    qd=DNSQR(qname=qname, qtype="A"),
+                    an=DNSRR(rrname=qname, type="A", ttl=60, rdata="10.42.99.10"),
+                )
+            )
+            r_pkt.time = q_pkt.time + 0.005
+            packets.extend([q_pkt, r_pkt])
+
+    store, analysis_id = _persist_synthetic_capture(
+        tmp_path, "dns_budget_scenario.pcap", packets, analysis_id="aid_dns_budget"
+    )
+    findings = store.get_findings(analysis_id)
+    assert len(findings) >= 2
+    by_src = {
+        f.src_ip: f
+        for f in findings
+        if f.detection_name == "High-Frequency DNS Query Activity"
+    }
+    f21 = by_src["10.42.10.21"]
+    assert len(f21.packet_references) == 75
+
+    cfg = AIConfig()  # default max_evidence_packets=40, max_context_tokens_budget=3000
+    builder = EvidenceContextBuilder(store, cfg)
+
+    # 1. Explain All Findings retains non-empty representative packets from BOTH findings
+    all_bundle, all_prompt = builder.build_prompt_context(analysis_id, target_finding_id=None)
+    assert len(all_prompt) <= cfg.max_context_tokens_budget * 4
+    assert 0 < len(all_bundle.targeted_packets) <= cfg.max_evidence_packets
+    assert all_bundle.retrieved_packet_indices == sorted(p.packet_index for p in all_bundle.targeted_packets)
+    payload_str = all_prompt.split("\n", 1)[1].rsplit("\n", 1)[0]
+    parsed_prompt = json.loads(payload_str)
+    assert parsed_prompt["retrieved_packet_indices"] == all_bundle.retrieved_packet_indices
+    assert parsed_prompt["known_ips"] == ["10.42.10.21", "10.42.10.22", "10.42.20.53"]
+    assert "10.42.20.22" not in parsed_prompt["known_ips"]
+    assert len(parsed_prompt["targeted_packets"]) == len(all_bundle.targeted_packets)
+    represented_sources = {p["src_ip"] for p in parsed_prompt["targeted_packets"]}
+    assert "10.42.10.21" in represented_sources
+    assert "10.42.10.22" in represented_sources
+
+    # 2. Individual finding retrieves bounded representative subset (never all 75) & syncs prompt
+    one_bundle, one_prompt = builder.build_prompt_context(
+        analysis_id, target_finding_id=f21.finding_id
+    )
+    assert len(one_prompt) <= cfg.max_context_tokens_budget * 4
+    assert 0 < len(one_bundle.targeted_packets) < 75
+    assert one_bundle.retrieved_packet_indices == sorted(p.packet_index for p in one_bundle.targeted_packets)
+    one_payload = json.loads(one_prompt.split("\n", 1)[1].rsplit("\n", 1)[0])
+    assert one_payload["retrieved_packet_indices"] == one_bundle.retrieved_packet_indices
+    assert all(p["src_ip"] == "10.42.10.21" for p in one_payload["targeted_packets"])
+
+    # Strict grounding still rejects a packet in finding.packet_references NOT in retrieved context
+    unretrieved_ref = next(
+        idx for idx in f21.packet_references if idx not in one_bundle.retrieved_packet_indices
+    )
+    validator = GroundingValidator(one_bundle)
+    res_bad = validator.validate(f"Packet #{unretrieved_ref} triggered the rule.")
+    assert res_bad.is_valid is False
+    assert unretrieved_ref in res_bad.ungrounded_packet_refs
+
+    # 3. Empty/invalid packet references are safely ignored without crashing
+    from tracenet.ai.context import _select_targeted_indices
+
+    bad_finding = f21.model_copy(update={"packet_references": [0, -5, True, False]})  # type: ignore[list-item]
+    assert _select_targeted_indices([bad_finding], [], target_finding=bad_finding, max_packets=10) == []
+
+    # 4. DNS limitation wording distinguishes plaintext port 53 DNS from encrypted channels
+    #    and acknowledges DNS query domains are extracted when present in targeted_packets
+    lims_with_pkts = " ".join(_build_evidence_based_limitations(one_bundle)).lower()
+    assert "plaintext" in lims_with_pkts
+    assert "port 53 dns" in lims_with_pkts
+    assert "query names, types, and qr flags are extracted" in lims_with_pkts
+
+    empty_pkt_bundle = one_bundle.model_copy(update={"targeted_packets": [], "retrieved_packet_indices": []})
+    lims_no_pkts = " ".join(_build_evidence_based_limitations(empty_pkt_bundle)).lower()
+    assert "not included in the retrieved context sample" in lims_no_pkts
+
+
+def test_explain_all_and_individual_natural_packet_citation_formats(tmp_path: Path) -> None:
+    """Verify 'packet indices include ...', 'packets include index ...', and scrubbing."""
+    from tracenet.ai.assistant import _scrub_ungrounded_packet_refs
+
+    packets = [
+        _ip_pkt("10.42.10.21", "10.42.20.53") / TCP(sport=50000 + i, dport=53, flags="S")
+        for i in range(10)
+    ]
+    for i, pkt in enumerate(packets):
+        pkt.time = 1700400000.0 + i * 0.1
+
+    store, analysis_id = _persist_synthetic_capture(
+        tmp_path, "pkt_formats.pcap", packets, analysis_id="aid_pkt_formats"
+    )
+    bundle = EvidenceContextBuilder(store, AIConfig(max_evidence_packets=20)).build(analysis_id)
+    validator = GroundingValidator(bundle)
+
+    # 1. Phrasing observed in individual finding: "Retrieved packet indices include 1, 3, and 5."
+    res_ind = validator.validate(
+        "Retrieved packet indices include 1, 3, and 5. Timestamp 2026-09-02T14:06:00+00:00 "
+        "on port 53 involving 10.42.10.21 and finding fnd_1234567890abcdef."
+    )
+    assert res_ind.valid_packet_refs == [1, 3, 5]
+    assert res_ind.ungrounded_packet_refs == []
+    assert 53 not in res_ind.valid_packet_refs and 53 not in res_ind.ungrounded_packet_refs
+    assert 2026 not in res_ind.ungrounded_packet_refs
+
+    # 2. Phrasing observed in Explain All: "Representative packets include index 1 (a), index 3 (b), index 9."
+    res_all = validator.validate(
+        "Representative packets include index 1 (`a.test`), index 3 (`b.test`), and index 9 (`c.test`)."
+    )
+    assert res_all.is_valid is True
+    assert res_all.valid_packet_refs == [1, 3, 9]
+    assert res_all.ungrounded_packet_refs == []
+
+    # 3. Canonical, plain, and 'packet index' variations all work
+    res_var = validator.validate("See packet #2, Packet 4, and packet index 6.")
+    assert res_var.is_valid is True
+    assert res_var.valid_packet_refs == [2, 4, 6]
+
+    # 4. Unsupported 'index 9999' on a packet line is flagged and scrubbed from displayed text
+    mixed_text = "Representative packets include index 1 (`ok.test`) and index 9999 (`bad.test`)."
+    res_bad = validator.validate(mixed_text)
+    assert res_bad.is_valid is False
+    assert res_bad.valid_packet_refs == [1]
+    assert res_bad.ungrounded_packet_refs == [9999]
+    scrubbed = _scrub_ungrounded_packet_refs(
+        mixed_text,
+        valid_refs=set(res_bad.valid_packet_refs),
+        ungrounded_refs=set(res_bad.ungrounded_packet_refs),
+    )
+    assert "index 1" in scrubbed
+    assert "9999" not in scrubbed
+    assert "[unverified packet reference removed]" in scrubbed
+
+    # 5. Non-packet line containing unrelated 'index 0' is NOT treated as a packet citation
+    unrelated = validator.validate("Array index 0 holds metadata on port 443 for 10.42.10.21.")
+    assert unrelated.valid_packet_refs == []
+    assert unrelated.ungrounded_packet_refs == []

@@ -35,6 +35,9 @@ class EvidenceBundle(BaseModel):
 
     analysis_id: str
     filename: str
+    file_size_bytes: int = 0
+    capture_start: str | None = None
+    capture_end: str | None = None
     summary: TrafficSummary
     top_flows: list[FlowRecord] = Field(default_factory=list)
     findings: list[DetectionFinding] = Field(default_factory=list)
@@ -42,6 +45,8 @@ class EvidenceBundle(BaseModel):
     stages: list[InvestigationStage] = Field(default_factory=list)
     timeline_highlights: list[TimelineEvent] = Field(default_factory=list)
     targeted_packets: list[PacketRecord] = Field(default_factory=list)
+    retrieved_packet_indices: list[int] = Field(default_factory=list)
+    known_ips: list[str] = Field(default_factory=list)
 
 
 class FindingExplanationRequest(BaseModel):
@@ -120,6 +125,7 @@ class InvestigationReportResponse(BaseModel):
     observed_facts: list[str] = Field(default_factory=list)
     findings_summary: list[str] = Field(default_factory=list)
     attack_progression: list[str] = Field(default_factory=list)
+    observed_packet_references: list[int] = Field(default_factory=list)
     evidence_references: dict[str, list[int]] = Field(default_factory=dict)
     uncertainties_and_limitations: list[str] = Field(default_factory=list)
     recommended_steps: list[str] = Field(default_factory=list)

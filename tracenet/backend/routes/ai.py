@@ -182,6 +182,7 @@ def get_ai_report(
     )
 
     cached = store.get_ai_report(analysis_id, format)
+    sibling_format: Literal["json", "markdown"] = "markdown" if format == "json" else "json"
     if (
         cached is not None
         and cached.provider_used == expected_provider
@@ -189,14 +190,23 @@ def get_ai_report(
     ):
         report = cached
     else:
-        try:
-            report = service.generate_report(analysis_id, report_format=format)
-        except AnalysisNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(exc),
-            ) from exc
-        store.save_ai_report(report_id=f"rpt_{uuid4().hex[:16]}", report=report)
+        sibling = store.get_ai_report(analysis_id, sibling_format)
+        if (
+            sibling is not None
+            and sibling.provider_used == expected_provider
+            and sibling.model_used == expected_model
+        ):
+            report = sibling.model_copy(update={"report_format": format})
+            store.save_ai_report(report_id=f"rpt_{uuid4().hex[:16]}", report=report)
+        else:
+            try:
+                report = service.generate_report(analysis_id, report_format=format)
+            except AnalysisNotFoundError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+            store.save_ai_report(report_id=f"rpt_{uuid4().hex[:16]}", report=report)
 
     if format == "markdown":
         return Response(
